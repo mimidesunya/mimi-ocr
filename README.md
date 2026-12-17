@@ -9,6 +9,7 @@ PDF だけでなく、Word (`.docx` / `.doc`)、ODT、PowerPoint (`.pptx`) も�
 - PDF / Word / ODT / PowerPoint の Markdown 化
 - 音声ファイルの発言者分離つき Markdown / 反訳書化
 - ReazonSpeech K2 / sherpa-onnx によるローカル音声認識と AI 後処理
+- NVIDIA GPU で動く Parakeet（日本語）＋話者分離のローカル音声認識
 - Gemini / Claude / OpenAI の切り替え
 - PDF での `ndlocr-lite` 併用（既定は、頁の画像を AI に読ませ、ndlocr-lite の読みを参考に添える方式）
 - API キーなしで使える無料の道（ndlocr-lite だけで読み、検索できる PDF も作る）
@@ -33,6 +34,7 @@ PDF だけでなく、Word (`.docx` / `.doc`)、ODT、PowerPoint (`.pptx`) も�
 - Windows リリースパッケージ利用時: Node.js / npm は不要
 - `ndlocr-lite` は初回利用時に 1.4.0（GitHub のタグ）をアプリ標準の保存先へ自動で入れる。裁判書類の表と FAX の画質では 2.0 より正確だったため。設定の `tools.ndlocrLite.version` を `2` にすると PyPI の 2.x を使う（Python 3.11 以上が無い PC では uv で Python 3.12 も入れるので、Python を自分で入れなくてよい。初回は部品とモデルを合わせて約260MB取るので数分かかる）
 - ReazonSpeech K2 を使う場合は Python 3.10 以上（初回利用時に `reazonspeech.k2.asr` と `sherpa-onnx` を専用 venv へ自動準備）
+- Parakeet を使う場合は NVIDIA の GPU（VRAM 6GB 以上。RTX 50 系で確認）。初回に PyTorch（CUDA 13）・NeMo・Silero VAD を専用 venv（`.mimi-tools/parakeet-venv`、約4GB）へ、モデル（約3GB）を `.mimi-tools/huggingface` へ自動で入れる。64 ビットの Python 3.11 以上が無ければ uv で入れる
 - macOS で無音カットや音声変換を使う場合は ffmpeg（例: `brew install ffmpeg`）
 - Windowsランチャーを小さく作る場合は MinGW-w64 の `gcc` / `windres`
 - MinGW-w64 がない環境で Windows EXE ビルドを行う場合は .NET 10 SDK
@@ -113,12 +115,17 @@ npm run transcribe -- .\meeting.wav --target=general --provider=gemini --model=g
 npm run transcribe -- .\meeting.wav --provider=gemini --postprocess-ai=openai --postprocess-model=gpt-5.6-sol
 npm run transcribe -- .\meeting.wav --provider=reazon-k2 --postprocess-ai=gemini
 npm run transcribe -- .\meeting.wav --provider=reazon-k2 --postprocess-ai=off
+npm run transcribe -- .\call.mp3 --provider=parakeet --postprocess-ai=off
 npm run transcribe -- .\a.m4a .\b.m4a --mode=batch --batch_size=2 --auto_rename
 npm run transcribe -- .\meeting.m4a --context-text "登場人物: 田中、佐藤。専門用語: 反訳書。"
 npm run transcribe -- .\meeting.m4a --trim_silence
 ```
 
 `--provider=reazon-k2` は ReazonSpeech K2 / sherpa-onnx をローカルで実行し、既定では短いチャンクへ分割してから文字起こしします。`--postprocess-ai=auto|gemini|openai|off` で、ローカルASR結果をAIに渡して話者・句読点・反訳書形式へ整えるかを選べます。`--postprocess-model` を併用すると、音声認識モデルとは独立したChatモデルを指定できます。AI後処理を使わない場合はチャンク単位の生起こしから Markdown を作ります。
+
+`--provider=parakeet` は、NVIDIA の日本語モデル Parakeet-TDT-CTC（`nvidia/parakeet-tdt_ctc-0.6b-ja`、CC-BY-4.0）を GPU で動かします。音声を ffmpeg の dynaudnorm で音量をそろえてから Silero VAD（MIT）で発話ごとに切り、Nemotron-3-Diarization（`nvidia/Nemotron-3-Diarization`、OpenMDW-1.1、商用可）で話者を分けて、話者が替わる所でも切ってから認識します。表の「話者ID」に `spk:1`・`spk:2` が付き、行ごとに開始・終了時刻が入ります（話者の名前は付けません）。VAD が落とした発話の端は、話者分離が声と見た範囲まで前後 1.5 秒以内で広げます。`--diarize=off` で話者分離を止め、`--vad-threshold=0.3`（小さいほど小さい声を拾う）、`--loudnorm=off`、`--parakeet-device=cpu`、`--model=dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue` なども指定できます。音声も書き起こしも外へ送りません（`--postprocess-ai=off` のとき）。
+
+2026-12 に裁判所との電話の録音（7 分、相手側の声が小さい）で K2 と比べた結果: K2（25 秒のチャンク）は小さい声の期日の確認などを落としたが、Parakeet は落とさず、地の文の誤りも少なかった。確かめたい要点の語 24 のうち K2 は 13、Parakeet は 18。話者は 3 人に分かれ、発言の振り分けはおおむね正しかった。GPU（RTX 5060 Ti）で 7 分の録音が約 45 秒（うちモデル読み込み約 25 秒）、VRAM は約 5GB。ただし「別訴→別荘・ベスト」「乙→押忍・オス」「人証→認証」のような法律の語の聞き違いは残る（同じ試験で kotoba-whisper v2.0、Qwen3-ASR-1.7B、Kanaria も直らなかった）。
 
 AI後処理を有効にした長時間音声では、書き起こし完了後に全体の話者対応・固有名詞を解析し、補正文の生成だけを安全なサイズへ分割します。全補正分割で同じ `speaker_id` と具体名の対応を使い、元の話者ID、発言ID、ミリ秒精度の開始・終了時刻を内部で維持して再結合します。出力は開始時刻で安定ソートされ、Chat APIの応答内で発言が欠落した場合や構造化結果を読めない分割は生起こしを保持します。一方、無効なAPIキー、権限、モデル指定、通信障害などChat APIリクエスト自体が失敗した場合は、未補正結果を成功扱いで保存せずエラー終了します。一般モードの表は話者IDとミリ秒時刻を表示し、提出用の法匪モードは話者ID列を省いて開始・終了時刻を秒単位で表示します。
 
@@ -208,6 +215,7 @@ npm run pdf-pages -- --pages 1-8 --two-up --direction rtl .\sample.pdf
 音声認識でも `--mode=batch` / `--batch_size` / `--auto_rename` を使えます。音声のバッチは複数ファイルの並列処理、自動改名は変更前のファイル名と文字起こし内容を併せて判断し、音声ファイル本体と出力Markdown名を同じ stem で作る機能です。
 `--context-text` または `--context-file` で、登場人物や固有名詞などの事前コンテキストも渡せます。
 ReazonSpeech K2 を使う場合は `--reazon-language=ja|ja-en|ja-en-mls-5k`、`--reazon-device=cpu|cuda|coreml`、`--reazon-precision=fp32|int8|int8-fp32`、`--reazon-chunk-sec=25` を指定できます。
+Parakeet を使う場合は `--parakeet-device=cuda|cpu`、`--diarize=on|off`、`--vad-threshold=0.3`、`--loudnorm=on|off`、`--parakeet-python=<準備済みPython>` を指定できます。設定は `config.json` の `tools.parakeet`（`model`・`diarization`・`vadThreshold`・`maxSegmentSec`・`torchIndexUrl` など）に書けます。
 既存の音声認識 Markdown があり、使用モデル・Chat API全体補正・出力要件が現在の設定と一致する場合はAPI処理をスキップします。旧版の一般モード出力にGemini Transcribeの話者ID・開始／終了時刻がない場合や、補正モデルを変更した場合は自動的に再認識し、置換前のMarkdownを `*_旧結果.md` として保存します。mimi-ocrの設定メタデータがない手編集Markdownは従来どおり保護してスキップします。
 `--trim_silence` を付けると、クライアント側で ffmpeg により無音区間をカットしてからAIへ渡します。出力時刻は元音声上の時刻へ補正され、Markdown末尾の不可視コメントに無音カット設定と削除区間の要約を残します。
 

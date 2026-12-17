@@ -75,6 +75,20 @@
       "autoInstall": true,
       "cacheDir": ""
     },
+    "parakeet": {
+      "pythonPath": "",
+      "basePythonPath": "",
+      "model": "nvidia/parakeet-tdt_ctc-0.6b-ja",
+      "device": "cuda",
+      "diarization": true,
+      "diarizationModel": "nvidia/Nemotron-3-Diarization",
+      "vadThreshold": 0.3,
+      "maxSegmentSec": 20,
+      "loudnorm": true,
+      "torchIndexUrl": "",
+      "autoInstall": true,
+      "cacheDir": ""
+    },
     "vibeVoiceAsr": {
       "binaryPath": "",
       "vaeModelPath": "",

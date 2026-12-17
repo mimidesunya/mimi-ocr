@@ -2,7 +2,7 @@
  * 音声ファイルを発言者分離つき Markdown に変換します。
  *
  * 使い方:
- *   node src/transcribe_audio.js --target=general|houhi --provider=openai|gemini|reazon-k2 --mode=sync|batch --model=MODEL <音声ファイル...>
+ *   node src/transcribe_audio.js --target=general|houhi --provider=openai|gemini|reazon-k2|parakeet|vibevoice-asr --mode=sync|batch --model=MODEL <音声ファイル...>
  */
 const fs = require('fs');
 const os = require('os');
@@ -25,7 +25,7 @@ const {
     parseTimestamp,
     formatTimestamp,
 } = require('./lib/audio_silence');
-const { resolveFfmpegTools, resolveReazonK2, resolveVibeVoiceAsr } = require('./lib/tool_resolver');
+const { resolveFfmpegTools, resolveReazonK2, resolveParakeet, resolveVibeVoiceAsr } = require('./lib/tool_resolver');
 
 const SUPPORTED_AUDIO_EXTENSIONS = new Set([
     '.mp3',
@@ -78,6 +78,14 @@ const GEMINI_TRANSCRIBE_SINGLE_SPEAKER_ID = 'spk:0';
 const REAZON_K2_DEFAULT_CHUNK_SEC = 25;
 const REAZON_K2_MIN_CHUNK_SEC = 5;
 const REAZON_K2_MAX_CHUNK_SEC = 120;
+// Parakeet: NVIDIA の日本語 Parakeet-TDT-CTC（NeMo）を GPU で。音量をそろえ、Silero VAD で発話に切り、
+// Nemotron-3-Diarization で話者を分ける。2026-12 の試験で K2 より小さい声を落とさず、話者も分けられた。
+const DEFAULT_PARAKEET_MODEL = 'nvidia/parakeet-tdt_ctc-0.6b-ja';
+const DEFAULT_PARAKEET_DIARIZATION_MODEL = 'nvidia/Nemotron-3-Diarization';
+const PARAKEET_DEFAULT_VAD_THRESHOLD = 0.3;
+const PARAKEET_DEFAULT_MAX_SEGMENT_SEC = 20;
+const PARAKEET_MIN_SEGMENT_SEC = 5;
+const PARAKEET_MAX_SEGMENT_SEC = 30;
 const DEFAULT_VIBEVOICE_MODEL = 'microsoft/VibeVoice-ASR-BitNet';
 const VIBEVOICE_DEFAULT_CHUNK_SEC = 1200;
 const VIBEVOICE_MIN_CHUNK_SEC = 60;
@@ -135,6 +143,7 @@ type TranscriptionOptions = {
     postprocessModel?: string;
     silenceTrim: Record<string, any>;
     reazonK2: Record<string, any>;
+    parakeet: Record<string, any>;
     vibeVoiceAsr: Record<string, any>;
     openaiApiKey?: string;
     openaiBaseUrl?: string;
@@ -250,6 +259,26 @@ function parseArgs(argv: string[]) {
             options.reazonPython = readValue(arg);
         } else if (arg.startsWith('--reazon_python=')) {
             options.reazonPython = arg.slice('--reazon_python='.length).trim();
+        } else if (arg.startsWith('--parakeet-device=')) {
+            options.parakeetDevice = arg.slice('--parakeet-device='.length).trim();
+        } else if (arg === '--parakeet-device' || arg === '--parakeet_device') {
+            options.parakeetDevice = readValue(arg);
+        } else if (arg.startsWith('--parakeet-python=')) {
+            options.parakeetPython = arg.slice('--parakeet-python='.length).trim();
+        } else if (arg === '--parakeet-python' || arg === '--parakeet_python') {
+            options.parakeetPython = readValue(arg);
+        } else if (arg.startsWith('--diarize=')) {
+            options.diarize = arg.slice('--diarize='.length).trim();
+        } else if (arg === '--diarize') {
+            options.diarize = 'on';
+        } else if (arg === '--no-diarize' || arg === '--no_diarize') {
+            options.diarize = 'off';
+        } else if (arg.startsWith('--vad-threshold=')) {
+            options.vadThreshold = arg.slice('--vad-threshold='.length).trim();
+        } else if (arg === '--vad-threshold' || arg === '--vad_threshold') {
+            options.vadThreshold = readValue(arg);
+        } else if (arg.startsWith('--loudnorm=')) {
+            options.loudnorm = arg.slice('--loudnorm='.length).trim();
         } else if (arg.startsWith('--vibevoice-threads=')) {
             options.vibevoiceThreads = arg.slice('--vibevoice-threads='.length).trim();
         } else if (arg === '--vibevoice-threads' || arg === '--vibevoice_threads') {
@@ -297,7 +326,23 @@ function normalizeProvider(value: any) {
     if (text === 'vibevoice' || text === 'vibevoice-asr' || text === 'vibevoiceasr' || text === 'vibevoice-bitnet' || text === 'vibeasr') {
         return 'vibevoice-asr';
     }
+    if (text === 'parakeet' || text === 'parakeet-ja' || text === 'nemo') {
+        return 'parakeet';
+    }
     return 'openai';
+}
+
+function normalizeOnOff(value: any, fallback: boolean) {
+    const text = String(value ?? '').toLowerCase().trim();
+    if (text === 'on' || text === 'true' || text === 'yes' || text === '1') return true;
+    if (text === 'off' || text === 'false' || text === 'no' || text === '0' || text === 'none') return false;
+    return fallback;
+}
+
+function normalizeParakeetDevice(value: any) {
+    const text = String(value || '').toLowerCase().trim();
+    if (text === 'cpu' || /^cuda(?::\d+)?$/.test(text)) return text;
+    return 'cuda';
 }
 
 function normalizePostprocessAi(value: any) {
@@ -366,6 +411,7 @@ function normalizeOptions(cliOptions: Record<string, string | boolean>): Transcr
     const gemini = getProviderConfig('gemini') || {};
     const reazonK2Config = config.tools?.reazonK2 || {};
     const vibeVoiceConfig = config.tools?.vibeVoiceAsr || {};
+    const parakeetConfig = config.tools?.parakeet || {};
     const provider = normalizeProvider(cliOptions.provider || transcription.provider || DEFAULT_PROVIDER);
     const target = normalizeTarget(cliOptions.target || transcription.target || DEFAULT_TARGET);
     const language = String(cliOptions.language || transcription.language || 'ja');
@@ -381,7 +427,9 @@ function normalizeOptions(cliOptions: Record<string, string | boolean>): Transcr
             ? transcription.reazonLanguage || reazonK2Config.language || DEFAULT_REAZON_K2_MODEL
             : provider === 'vibevoice-asr'
                 ? vibeVoiceConfig.modelId || DEFAULT_VIBEVOICE_MODEL
-                : openai.transcriptionModel || DEFAULT_OPENAI_MODEL;
+                : provider === 'parakeet'
+                    ? transcription.parakeetModel || parakeetConfig.model || DEFAULT_PARAKEET_MODEL
+                    : openai.transcriptionModel || DEFAULT_OPENAI_MODEL;
     const reazonLanguage = normalizeReazonLanguage(cliOptions.reazonLanguage || cliOptions.model || transcription.reazonLanguage || reazonK2Config.language || providerModel);
     const cliModelRaw = String(cliOptions.model || '').trim();
     const cliModel = cliModelRaw && cliModelRaw.toLowerCase() !== 'auto' ? cliModelRaw : '';
@@ -416,6 +464,19 @@ function normalizeOptions(cliOptions: Record<string, string | boolean>): Transcr
             autoInstall: reazonK2Config.autoInstall !== false,
             cacheDir: String(reazonK2Config.cacheDir || '').trim(),
             packageSpec: String(reazonK2Config.packageSpec || '').trim(),
+        },
+        parakeet: {
+            device: normalizeParakeetDevice(cliOptions.parakeetDevice || transcription.parakeetDevice || parakeetConfig.device || 'cuda'),
+            diarization: normalizeOnOff(cliOptions.diarize ?? transcription.diarization ?? parakeetConfig.diarization, true),
+            diarizationModel: String(parakeetConfig.diarizationModel || DEFAULT_PARAKEET_DIARIZATION_MODEL).trim(),
+            vadThreshold: parseNumberOption(cliOptions.vadThreshold || transcription.vadThreshold || parakeetConfig.vadThreshold, PARAKEET_DEFAULT_VAD_THRESHOLD, 0.05, 0.95),
+            maxSegmentSec: parseNumberOption(parakeetConfig.maxSegmentSec, PARAKEET_DEFAULT_MAX_SEGMENT_SEC, PARAKEET_MIN_SEGMENT_SEC, PARAKEET_MAX_SEGMENT_SEC),
+            loudnorm: normalizeOnOff(cliOptions.loudnorm ?? transcription.loudnorm ?? parakeetConfig.loudnorm, true),
+            pythonPath: String(cliOptions.parakeetPython || parakeetConfig.pythonPath || '').trim(),
+            basePythonPath: String(parakeetConfig.basePythonPath || '').trim(),
+            torchIndexUrl: String(parakeetConfig.torchIndexUrl || '').trim(),
+            autoInstall: parakeetConfig.autoInstall !== false,
+            cacheDir: String(parakeetConfig.cacheDir || '').trim(),
         },
         vibeVoiceAsr: {
             modelId: String(vibeVoiceConfig.modelId || DEFAULT_VIBEVOICE_MODEL).trim(),
@@ -519,6 +580,7 @@ function defaultModelForProvider(provider: string) {
     if (provider === 'gemini') return DEFAULT_GEMINI_MODEL;
     if (provider === 'reazon-k2') return DEFAULT_REAZON_K2_MODEL;
     if (provider === 'vibevoice-asr') return DEFAULT_VIBEVOICE_MODEL;
+    if (provider === 'parakeet') return DEFAULT_PARAKEET_MODEL;
     return DEFAULT_OPENAI_MODEL;
 }
 
@@ -1201,6 +1263,316 @@ function buildReazonRawItems(chunks: any[], results: any[]): TranscriptItem[] {
     }).filter(item => item.text && item.text !== '【文字起こし結果が空です】');
 }
 
+// Parakeet の実行部。VAD で発話に切り、話者が替わる所でさらに切ってから、区間ごとに認識する。
+// 出力は {"duration", "diarized", "items": [{"start", "end", "speaker"?, "text"}]}（秒）。進み具合は標準エラーへ。
+const PARAKEET_RUNNER = String.raw`
+import argparse
+import json
+import os
+import sys
+import time
+import warnings
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+warnings.filterwarnings("ignore")
+os.environ.setdefault("NEMO_LOG_LEVEL", "ERROR")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+
+
+def log(message):
+    print("[parakeet] " + message, file=sys.stderr, flush=True)
+
+
+def vad_segments(audio, sr, threshold, max_sec):
+    import torch
+    from silero_vad import get_speech_timestamps, load_silero_vad
+    model = load_silero_vad()
+    stamps = get_speech_timestamps(
+        torch.from_numpy(audio), model, threshold=threshold, sampling_rate=sr,
+        min_silence_duration_ms=300, speech_pad_ms=200, max_speech_duration_s=max_sec,
+        return_seconds=True)
+    return [(float(s["start"]), float(s["end"])) for s in stamps]
+
+
+def diarize(audio, sr, model_id, device):
+    import torch
+    from transformers import AutoModelForAudioFrameClassification, AutoProcessor
+    processor = AutoProcessor.from_pretrained(model_id)
+    model = AutoModelForAudioFrameClassification.from_pretrained(model_id).to(device).eval()
+    if processor.feature_extractor.sampling_rate != sr:
+        raise RuntimeError("diarization model expects %d Hz" % processor.feature_extractor.sampling_rate)
+    inputs = processor(audio, sampling_rate=sr).to(model.device, dtype=model.dtype)
+    with torch.inference_mode():
+        logits = model(**inputs).logits
+    turns = processor.extract_speaker_dict(logits, inputs.attention_mask)[0]
+    del model
+    if device.startswith("cuda"):
+        torch.cuda.empty_cache()
+    return [(int(t["Speaker"]), float(t["Start"]), float(t["End"])) for t in turns]
+
+
+def extend_with_turns(segments, turns, max_extend):
+    """VAD drops the quiet end of a phrase that the diarizer still hears as speech.
+    Stretch a VAD segment to the edges of the speaker turns it overlaps, by at most
+    max_extend seconds on each side and never into the neighbouring segment."""
+    out = []
+    for i, (start, end) in enumerate(segments):
+        lo = out[-1][1] if out else 0.0
+        hi = segments[i + 1][0] if i + 1 < len(segments) else float("inf")
+        new_start, new_end = start, end
+        for _, s0, s1 in turns:
+            if s0 < start < s1:
+                new_start = min(new_start, max(s0, start - max_extend, lo))
+            if s0 < end < s1:
+                new_end = max(new_end, min(s1, end + max_extend, hi))
+        out.append((new_start, new_end))
+    return out
+
+
+def split_by_speaker(segments, turns, min_piece):
+    """Cut each speech segment where the dominant speaker changes, and label the pieces."""
+    import numpy as np
+    step = 0.05
+    total = max([e for _, e in segments] + [t[2] for t in turns]) + step
+    speaker_ids = sorted({t[0] for t in turns})
+    cover = np.zeros((int(total / step) + 2, len(speaker_ids)), dtype=np.float32)
+    for spk, s0, s1 in turns:
+        cover[int(s0 / step):int(np.ceil(s1 / step)), speaker_ids.index(spk)] += 1.0
+    dominant = [speaker_ids[i] if cover[f, i] > 0 else None
+                for f, i in enumerate(cover.argmax(axis=1))] if speaker_ids else []
+    out = []
+    for start, end in segments:
+        frames = dominant[int(start / step):int(end / step)]
+        pieces = []
+        cur_spk, cur_start = None, start
+        for i, spk in enumerate(frames):
+            if spk is None:
+                continue
+            if cur_spk is None:
+                cur_spk = spk
+                continue
+            if spk != cur_spk:
+                cut = start + i * step
+                pieces.append([cur_start, cut, cur_spk])
+                cur_spk, cur_start = spk, cut
+        pieces.append([cur_start, end, cur_spk])
+        merged = []
+        for piece in pieces:
+            if merged and (piece[1] - piece[0] < min_piece or merged[-1][1] - merged[-1][0] < min_piece):
+                prev = merged[-1]
+                keep = prev[2] if prev[1] - prev[0] >= piece[1] - piece[0] else piece[2]
+                prev[1] = piece[1]
+                prev[2] = keep if keep is not None else (prev[2] if prev[2] is not None else piece[2])
+            else:
+                merged.append(piece)
+        out.extend(tuple(p) for p in merged)
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default="nvidia/parakeet-tdt_ctc-0.6b-ja")
+    parser.add_argument("--diarization-model", default="nvidia/Nemotron-3-Diarization")
+    parser.add_argument("--no-diarization", action="store_true")
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--vad-threshold", type=float, default=0.3)
+    parser.add_argument("--max-segment-sec", type=float, default=20.0)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("audio")
+    args = parser.parse_args()
+
+    import numpy as np
+    import soundfile as sf
+    import torch
+
+    device = args.device
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        log("CUDA が使えないため CPU で動かします（遅くなります）")
+        device = "cpu"
+
+    audio, sr = sf.read(args.audio, dtype="float32", always_2d=True)
+    audio = audio.mean(axis=1).astype(np.float32)
+    if sr != 16000:
+        raise RuntimeError("16 kHz mono wav が必要です (got %d Hz)" % sr)
+    duration = len(audio) / sr
+
+    t0 = time.time()
+    segments = vad_segments(audio, sr, args.vad_threshold, args.max_segment_sec)
+    log("VAD: %d 区間 / 発話 %.1f 秒 / 全体 %.1f 秒 (%.1fs)" % (
+        len(segments), sum(e - s for s, e in segments), duration, time.time() - t0))
+
+    turns = []
+    if not args.no_diarization and segments:
+        t0 = time.time()
+        turns = diarize(audio, sr, args.diarization_model, device)
+        log("話者分離: %d 区間, 話者 %d 人 (%.1fs)" % (len(turns), len({t[0] for t in turns}), time.time() - t0))
+    if turns:
+        segments = extend_with_turns(segments, turns, 1.5)
+    pieces = split_by_speaker(segments, turns, 0.6) if turns else [(s, e, None) for s, e in segments]
+    pieces = [p for p in pieces if p[1] - p[0] >= 0.1]
+
+    t0 = time.time()
+    import nemo.collections.asr as nemo_asr
+    from nemo.utils import logging as nemo_logging
+    nemo_logging.setLevel(nemo_logging.ERROR)
+    model = nemo_asr.models.ASRModel.from_pretrained(args.model).to(device).eval()
+    log("ASR モデル読み込み %.1fs" % (time.time() - t0))
+    t0 = time.time()
+    clips = [audio[int(s * sr):int(e * sr)] for s, e, _ in pieces]
+    texts = []
+    if clips:
+        with torch.inference_mode():
+            results = model.transcribe(clips, batch_size=args.batch_size, verbose=False)
+        for r in results:
+            texts.append(str(getattr(r, "text", r) or "").strip())
+    log("ASR: %d 区間 (%.1fs)" % (len(clips), time.time() - t0))
+
+    speakers = {}
+    items = []
+    for (start, end, spk), text in zip(pieces, texts):
+        if not text:
+            continue
+        item = {"start": round(start, 3), "end": round(end, 3), "text": text}
+        if spk is not None:
+            if spk not in speakers:
+                speakers[spk] = len(speakers) + 1
+            item["speaker"] = speakers[spk]
+        items.append(item)
+    print(json.dumps({"duration": duration, "diarized": bool(turns), "items": items}, ensure_ascii=True))
+
+
+if __name__ == "__main__":
+    main()
+`;
+
+function writeTempPythonRunner(prefix: string, fileName: string, code: string) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    const scriptPath = path.join(dir, fileName);
+    fs.writeFileSync(scriptPath, code, 'utf-8');
+    return {
+        scriptPath,
+        cleanup: () => {
+            try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_err) {}
+        },
+    };
+}
+
+// Parakeet に渡す 16 kHz モノラルの wav を作る。電話の小さい側の声を拾うため、既定で dynaudnorm で音量をそろえる。
+async function createParakeetAudio(filePath: string, options: TranscriptionOptions) {
+    const ffmpeg = await getFfmpegPathForTranscription(options);
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mimi-ocr-parakeet-'));
+    const audioPath = path.join(tempDir, 'parakeet-16k.wav');
+    const args = ['-y', '-hide_banner', '-nostdin', '-i', filePath, '-vn'];
+    if (options.parakeet?.loudnorm !== false) {
+        args.push('-af', 'dynaudnorm=f=150:g=15:p=0.9:m=20');
+    }
+    args.push('-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', audioPath);
+    try {
+        await runProcess(ffmpeg, args);
+    } catch (err) {
+        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_cleanupError) {}
+        throw err;
+    }
+    return {
+        audioPath,
+        cleanup: () => {
+            try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_err) {}
+        },
+    };
+}
+
+function runPythonWithProgress(command: string, args: string[], env: Record<string, string>, logLabel: string): Promise<any> {
+    return new Promise((resolve, reject) => {
+        const child = spawn(command, args, { windowsHide: true, env });
+        let stdout = '';
+        let stderrTail = '';
+        let pending = '';
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (data: string) => { stdout += data; });
+        child.stderr.on('data', (data: string) => {
+            stderrTail = (stderrTail + data).slice(-8000);
+            pending += data;
+            const lines = pending.split(/\r?\n/);
+            pending = lines.pop() || '';
+            for (const line of lines) {
+                const match = line.match(/^\[parakeet\]\s*(.*)$/);
+                if (match) console.log(`[${logLabel}] ${match[1]}`);
+            }
+        });
+        child.on('error', reject);
+        child.on('close', code => {
+            if (code === 0) {
+                resolve({ stdout, stderr: stderrTail });
+            } else {
+                reject(new Error(`${logLabel} の実行に失敗しました (${code}): ${stderrTail.trim()}`));
+            }
+        });
+    });
+}
+
+async function runParakeet(audioPath: string, options: TranscriptionOptions) {
+    const resolved = await resolveParakeet(options.parakeet || {});
+    const runner = writeTempPythonRunner('mimi-parakeet-runner-', 'run_parakeet.py', PARAKEET_RUNNER);
+    const env = {
+        ...process.env,
+        HF_HOME: process.env.HF_HOME || resolved.cacheDir,
+        HUGGINGFACE_HUB_CACHE: process.env.HUGGINGFACE_HUB_CACHE || path.join(resolved.cacheDir, 'hub'),
+        PYTHONIOENCODING: 'utf-8',
+        PYTHONUTF8: '1',
+    };
+    try {
+        const args = [
+            runner.scriptPath,
+            '--model', options.model || DEFAULT_PARAKEET_MODEL,
+            '--device', options.parakeet?.device || 'cuda',
+            '--vad-threshold', String(options.parakeet?.vadThreshold ?? PARAKEET_DEFAULT_VAD_THRESHOLD),
+            '--max-segment-sec', String(options.parakeet?.maxSegmentSec ?? PARAKEET_DEFAULT_MAX_SEGMENT_SEC),
+            '--diarization-model', options.parakeet?.diarizationModel || DEFAULT_PARAKEET_DIARIZATION_MODEL,
+        ];
+        if (options.parakeet?.diarization === false) args.push('--no-diarization');
+        args.push(audioPath);
+        const result = await runPythonWithProgress(resolved.pythonPath, args, env as Record<string, string>, 'Parakeet');
+        const parsed = parseReazonK2RunnerOutput(result.stdout);
+        if (!parsed || !Array.isArray(parsed.items)) {
+            throw new Error('Parakeet の出力に items がありません。');
+        }
+        return parsed;
+    } finally {
+        runner.cleanup();
+    }
+}
+
+// 話者分離の番号（出てきた順に 1, 2, ...）を「話者N」と話者ID spk:N に。分離しなかったときは「話者不明」で ID なし。
+function buildParakeetRawItems(result: any): TranscriptItem[] {
+    const items = Array.isArray(result?.items) ? result.items : [];
+    return items
+        .map((item: any) => {
+            const text = String(item?.text || '').trim();
+            const startSec = Number(item?.start);
+            const endSec = Number(item?.end);
+            if (!text || !Number.isFinite(startSec)) return null;
+            const speakerNo = Number(item?.speaker);
+            const hasSpeaker = Number.isInteger(speakerNo) && speakerNo > 0;
+            const startMs = Math.round(startSec * 1000);
+            const endMs = Number.isFinite(endSec) ? Math.round(endSec * 1000) : undefined;
+            return {
+                speaker: hasSpeaker ? `話者${speakerNo}` : '話者不明',
+                ...(hasSpeaker ? { speakerId: `spk:${speakerNo}` } : {}),
+                startMs,
+                ...(endMs !== undefined ? { endMs, endTime: formatTranscriptTimeMs(endMs) } : {}),
+                time: formatTranscriptTimeMs(startMs),
+                text,
+            };
+        })
+        .filter(Boolean) as TranscriptItem[];
+}
+
 function normalizeVibeVoiceServerTranscript(value: any) {
     return String(value || '')
         .replace(/^\s+|\s+$/g, '')
@@ -1396,6 +1768,16 @@ function summarizeAudioChunking(preprocess: Record<string, any>) {
                 durationSec: Number(chunk.durationSec.toFixed(3)),
                 bytes: chunk.bytes,
             })),
+        };
+    }
+
+    const parakeetSegments = preprocess?.parakeetSegments;
+    if (Number.isFinite(parakeetSegments)) {
+        return {
+            applied: true,
+            engine: 'parakeet',
+            method: 'silero-vad',
+            count: parakeetSegments,
         };
     }
 
@@ -2495,6 +2877,7 @@ function buildTranscriptPostprocessPrompt(
 function localAsrLogLabel(provider: string) {
     if (provider === 'gemini') return 'Gemini Transcribe';
     if (provider === 'openai') return 'OpenAI Transcription';
+    if (provider === 'parakeet') return 'Parakeet';
     return provider === 'vibevoice-asr' ? 'VibeVoice ASR' : 'Reazon K2';
 }
 
@@ -2978,6 +3361,13 @@ function buildTranscriptionSettingsComment(sourcePath: string, options: Transcri
                 device: options.reazonK2?.device,
                 precision: options.reazonK2?.precision,
                 chunkSeconds: options.reazonK2?.chunkSeconds,
+            } : undefined,
+            parakeet: options.provider === 'parakeet' ? {
+                device: options.parakeet?.device,
+                diarization: options.parakeet?.diarization ? options.parakeet?.diarizationModel : 'off',
+                vadThreshold: options.parakeet?.vadThreshold,
+                maxSegmentSec: options.parakeet?.maxSegmentSec,
+                loudnorm: options.parakeet?.loudnorm ? 'dynaudnorm' : 'off',
             } : undefined,
             vibeVoiceAsr: options.provider === 'vibevoice-asr' ? {
                 modelId: options.vibeVoiceAsr?.modelId,
@@ -3665,6 +4055,23 @@ async function transcribeWithReazonK2(filePath: string, options: TranscriptionOp
     }
 }
 
+async function transcribeWithParakeet(filePath: string, options: TranscriptionOptions, preprocess: Record<string, any>) {
+    const prepared = await createParakeetAudio(filePath, options);
+    try {
+        const diarizeLabel = options.parakeet?.diarization === false ? 'off' : (options.parakeet?.diarizationModel || DEFAULT_PARAKEET_DIARIZATION_MODEL);
+        console.log(`[Parakeet] ローカル音声認識します (model=${options.model || DEFAULT_PARAKEET_MODEL}, device=${options.parakeet?.device || 'cuda'}, 話者分離=${diarizeLabel}, 音量そろえ=${options.parakeet?.loudnorm === false ? 'off' : 'on'})`);
+        const result = await runParakeet(prepared.audioPath, options);
+        const rawItems = buildParakeetRawItems(result);
+        preprocess.parakeetSegments = rawItems.length;
+        if (rawItems.length === 0) {
+            return { items: [], overview: {} };
+        }
+        return await postprocessTranscriptWithAi(filePath, rawItems, options);
+    } finally {
+        prepared.cleanup();
+    }
+}
+
 async function transcribeWithVibeVoiceAsr(filePath: string, options: TranscriptionOptions, preprocess: Record<string, any>) {
     const chunkSet = await createVibeVoiceAudioChunks(filePath, options);
     preprocess.vibeVoiceChunks = chunkSet.chunks.map((chunk: any) => ({
@@ -3707,6 +4114,9 @@ async function transcribePreparedAudio(preprocess: Record<string, any>, options:
     }
     if (options.provider === 'vibevoice-asr') {
         return transcribeWithVibeVoiceAsr(sourceAudioPath, options, preprocess);
+    }
+    if (options.provider === 'parakeet') {
+        return transcribeWithParakeet(sourceAudioPath, options, preprocess);
     }
 
     const dedicatedGeminiTranscription = options.provider === 'gemini' && isGeminiTranscribeModel(options.model);
@@ -3804,12 +4214,13 @@ function printUsage() {
     console.log(' 音声ファイルを Markdown に変換します。');
     console.log('');
     console.log(' 使い方:');
-    console.log('   node transcribe_audio.js --target=general|houhi --provider=openai|gemini|reazon-k2|vibevoice-asr --mode=sync|batch --batch_size=N --model=MODEL <音声ファイル...>');
+    console.log('   node transcribe_audio.js --target=general|houhi --provider=openai|gemini|reazon-k2|parakeet|vibevoice-asr --mode=sync|batch --batch_size=N --model=MODEL <音声ファイル...>');
     console.log('');
     console.log(' オプション: --auto_rename / --no_auto_rename / --skip_formatted_rename / --context-text <text> / --context-file <path>');
     console.log('           --trim_silence / --no_trim_silence / --silence_threshold_db=N / --min_silence_sec=N / --silence_padding_sec=N');
     console.log('           全体補正: --postprocess-ai=auto|gemini|openai|off / --postprocess-model=MODEL (書き起こし後、指定Chatモデルで全文を補正)');
     console.log('           Reazon K2: --reazon-language=ja|ja-en|ja-en-mls-5k / --reazon-device=cpu|cuda|coreml / --reazon-precision=fp32|int8|int8-fp32 / --reazon-chunk-sec=N');
+    console.log('           Parakeet (GPU): --model=nvidia/parakeet-tdt_ctc-0.6b-ja / --parakeet-device=cuda|cpu / --diarize=on|off / --vad-threshold=0.3 / --loudnorm=on|off (NeMo + Silero VAD + Nemotron話者分離)');
     console.log('           VibeVoice ASR (CPU): --vibevoice-threads=N / --vibevoice-chunk-sec=N (BitNet + VibeASR.cpp、GPU不要)');
     console.log(' 既存Markdownが現在設定と互換ならスキップし、旧形式・設定不一致なら旧結果を保存して再認識します。');
     console.log(' 対応拡張子: ' + Array.from(SUPPORTED_AUDIO_EXTENSIONS).join(', '));
@@ -3941,12 +4352,15 @@ async function processAudioFiles(files: string[], options: TranscriptionOptions,
     }
 
     let ok = true;
-    const effectiveBatchSize = (options.provider === 'gemini' || options.provider === 'reazon-k2' || options.provider === 'vibevoice-asr') ? 1 : options.batchSize;
+    const effectiveBatchSize = (options.provider === 'gemini' || options.provider === 'reazon-k2' || options.provider === 'parakeet' || options.provider === 'vibevoice-asr') ? 1 : options.batchSize;
     if (options.provider === 'gemini' && options.batchSize > effectiveBatchSize) {
         console.log(`[情報] Gemini音声認識は大容量アップロード安定化のため、実処理は1件ずつ行います`);
     }
     if (options.provider === 'reazon-k2' && options.batchSize > effectiveBatchSize) {
         console.log(`[情報] Reazon K2音声認識はモデルメモリ節約のため、実処理は1件ずつ行います`);
+    }
+    if (options.provider === 'parakeet' && options.batchSize > effectiveBatchSize) {
+        console.log(`[情報] Parakeet音声認識はGPUメモリ節約のため、実処理は1件ずつ行います`);
     }
     if (options.provider === 'vibevoice-asr' && options.batchSize > effectiveBatchSize) {
         console.log(`[情報] VibeVoice ASRはモデルメモリ節約のため、実処理は1件ずつ行います`);
@@ -3980,6 +4394,9 @@ async function main() {
     console.log(`[情報] モデル: ${model}`);
     if (options.provider === 'reazon-k2') {
         console.log(`[情報] Reazon K2: language=${options.reazonK2.language} / device=${options.reazonK2.device} / precision=${options.reazonK2.precision} / chunk=${options.reazonK2.chunkSeconds}s / AI後処理=${options.postprocessAi}`);
+    }
+    if (options.provider === 'parakeet') {
+        console.log(`[情報] Parakeet: model=${model} / device=${options.parakeet.device} / 話者分離=${options.parakeet.diarization ? 'on' : 'off'} / VAD=${options.parakeet.vadThreshold} / AI後処理=${options.postprocessAi}`);
     }
     if (options.provider === 'vibevoice-asr') {
         console.log(`[情報] VibeVoice ASR (CPU): model=${options.vibeVoiceAsr.modelId} / threads=${options.vibeVoiceAsr.threads} / chunk=${options.vibeVoiceAsr.chunkSeconds}s / AI後処理=${options.postprocessAi}`);
@@ -4043,6 +4460,7 @@ module.exports = {
     normalizeVibeVoiceServerTranscript,
     createMarkerReader,
     buildVibeVoiceRawItems,
+    buildParakeetRawItems,
     getOriginalFilenameDate,
     createGeminiAudioChunks,
     buildGeminiChunkRanges,

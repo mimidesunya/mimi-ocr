@@ -1,5 +1,5 @@
 type AudioModelSelection = {
-    provider: 'gemini' | 'openai' | 'reazon-k2' | 'vibevoice-asr';
+    provider: 'gemini' | 'openai' | 'reazon-k2' | 'parakeet' | 'vibevoice-asr';
     model: string;
     postprocessAi?: string;
     postprocessModel?: string;
@@ -82,6 +82,9 @@ function normalizeAudioModelSelection(value: any) {
     if (provider === 'reazon-k2') {
         return `reazon-k2:${normalizeReazonLanguage(model)}:${normalizePostprocessAi(postprocessAi, 'auto')}`;
     }
+    if (provider === 'parakeet') {
+        return `parakeet:auto:${normalizePostprocessAi(postprocessAi, 'off')}`;
+    }
     if (provider === 'vibevoice-asr') {
         return `vibevoice-asr:auto:${normalizePostprocessAi(postprocessAi, 'off')}`;
     }
@@ -110,6 +113,13 @@ function parseAudioModelSelection(value: any): AudioModelSelection {
             postprocessAi: normalizePostprocessAi(postprocessAi, 'auto'),
         };
     }
+    if (provider === 'parakeet') {
+        return {
+            provider: 'parakeet',
+            model: 'auto',
+            postprocessAi: normalizePostprocessAi(postprocessAi, 'off'),
+        };
+    }
     if (provider === 'vibevoice-asr') {
         return {
             provider: 'vibevoice-asr',
@@ -129,7 +139,7 @@ function resolveAudioExecutionOptions(
 ): AudioExecutionOptions {
     const provider = String(audioOptions?.provider || 'gemini').trim().toLowerCase();
     const postprocessAi = String(audioOptions?.postprocessAi || '').trim();
-    const supportsPostprocessSelection = provider === 'reazon-k2' || provider === 'vibevoice-asr';
+    const supportsPostprocessSelection = provider === 'reazon-k2' || provider === 'parakeet' || provider === 'vibevoice-asr';
     const serializedSelection = [
         provider,
         String(audioOptions?.model || 'auto'),
@@ -138,7 +148,7 @@ function resolveAudioExecutionOptions(
     const selection = parseAudioModelSelection(serializedSelection);
     const resolvedPostprocessAi = normalizePostprocessAi(
         postprocessAi || selection.postprocessAi,
-        selection.provider === 'vibevoice-asr' ? 'off' : 'auto',
+        selection.provider === 'vibevoice-asr' || selection.provider === 'parakeet' ? 'off' : 'auto',
     );
     const requestedPostprocessModel = String(audioOptions?.postprocessModel || '').trim();
     const resolvedPostprocessModel = (resolvedPostprocessAi === 'gemini' || resolvedPostprocessAi === 'openai')

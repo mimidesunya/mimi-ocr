@@ -8,6 +8,7 @@
 
 - OpenAI / Gemini 音声認識
 - ReazonSpeech K2 / sherpa-onnx ローカル音声認識
+- Parakeet（NeMo、GPU）＋ Silero VAD ＋ Nemotron 話者分離のローカル音声認識（`--provider=parakeet`）
 - ローカルASR結果の Gemini / OpenAI 後処理
 - 話者分離つき Markdown
 - 法匪向け反訳書形式
@@ -33,3 +34,4 @@
 - 固有名詞が多い音声
 - 既存 Markdown がある場合の再実行
 - Reazon K2 の初回セットアップ、`--postprocess-ai=off`、`--postprocess-ai=gemini|openai`
+- Parakeet の初回セットアップ（`.mimi-tools/parakeet-venv`）、`--diarize=on|off`、小さい声の側がある電話録音

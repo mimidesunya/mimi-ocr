@@ -181,7 +181,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 {
                     title: '主な設定',
                     items: [
-                        '音声モデルのコンボボックスで、Gemini、OpenAI、Reazon K2、VibeVoiceを選びます。',
+                        '音声モデルのコンボボックスで、Gemini、OpenAI、Reazon K2、Parakeet、VibeVoiceを選びます。',
                         '出力は、ふつうの議事録なら「一般」、反訳書風にしたいなら「法匪」を選びます。',
                         '「Chat APIで全体補正」をOnにすると、書き起こし完了後に全文の文脈を確認し、話者名・誤字・句読点をまとめて補正します。補正モデルは音声モデルとは別のコンボボックスで選べます。',
                         '無音カットをOnにすると、長い沈黙を先に短くしてからAIへ送ります。',
@@ -570,6 +570,10 @@ document.addEventListener('DOMContentLoaded', () => {
         appendModelOption(reazonGroup, audioValues, 'reazon-k2:ja-en:auto', '日本語・英語');
         appendModelOption(reazonGroup, audioValues, 'reazon-k2:ja-en-mls-5k:auto', '日本語・英語（MLS 5k）');
         audioModelSelect.appendChild(reazonGroup);
+        const parakeetGroup = document.createElement('optgroup');
+        parakeetGroup.label = 'Parakeet（ローカル・NVIDIA GPU）';
+        appendModelOption(parakeetGroup, audioValues, 'parakeet:auto:off', '日本語・話者分離つき');
+        audioModelSelect.appendChild(parakeetGroup);
         const localGroup = document.createElement('optgroup');
         localGroup.label = 'VibeVoice（ローカル）';
         appendModelOption(localGroup, audioValues, 'vibevoice-asr:auto:off', 'VibeVoice ASR（CPU）');

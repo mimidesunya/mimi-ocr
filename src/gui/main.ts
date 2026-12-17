@@ -660,14 +660,18 @@ ipcMain.handle('execute-script', async (event, {
         const providerId = resolvedAudioOptions.provider;
         const provider = providerId === 'reazon-k2'
             ? 'Reazon K2'
-            : providerId === 'vibevoice-asr'
-                ? 'VibeVoice ASR (CPU)'
-                : providerId === 'gemini'
-                    ? 'Gemini'
-                    : 'OpenAI';
+            : providerId === 'parakeet'
+                ? 'Parakeet'
+                : providerId === 'vibevoice-asr'
+                    ? 'VibeVoice ASR (CPU)'
+                    : providerId === 'gemini'
+                        ? 'Gemini'
+                        : 'OpenAI';
         const effectiveAudioModel = providerId === 'vibevoice-asr'
             ? 'microsoft/VibeVoice-ASR-BitNet'
-            : resolvedAudioOptions.model || '(未設定)';
+            : providerId === 'parakeet' && (!resolvedAudioOptions.model || resolvedAudioOptions.model === 'auto')
+                ? 'nvidia/parakeet-tdt_ctc-0.6b-ja'
+                : resolvedAudioOptions.model || '(未設定)';
         const postprocessProvider = resolvedAudioOptions.postprocessAi === 'gemini'
             ? 'Gemini'
             : resolvedAudioOptions.postprocessAi === 'openai'

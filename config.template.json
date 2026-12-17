@@ -24,6 +24,12 @@
       "chunkSeconds": 25,
       "autoInstall": true
     },
+    "parakeet": {
+      "pythonPath": "",
+      "device": "cuda",
+      "diarization": true,
+      "autoInstall": true
+    },
     "vibeVoiceAsr": {
       "binaryPath": "",
       "vaeModelPath": "",

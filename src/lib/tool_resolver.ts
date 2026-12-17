@@ -897,6 +897,119 @@ async function resolveReazonK2(settings: any = {}) {
     };
 }
 
+// Parakeet（NVIDIA NeMo の日本語音声認識）＋ Silero VAD ＋ Nemotron 話者分離。
+// RTX 50 系（Blackwell, sm_120）は CUDA 12.8 以上の PyTorch が要るので、Windows / Linux は cu130 の索引から入れる。
+const PARAKEET_MIN_PYTHON = [3, 11];
+const PARAKEET_TORCH_INDEX_URL = 'https://download.pytorch.org/whl/cu130';
+const PARAKEET_PACKAGES = ['nemo_toolkit[asr]', 'silero-vad', 'soundfile', 'transformers>=5.18'];
+
+function canImportParakeet(pythonPath) {
+    const result = spawnSync(pythonPath, ['-c', 'import torch, soundfile, silero_vad, transformers, nemo.collections.asr'], {
+        cwd: getToolsRoot(),
+        stdio: 'ignore',
+        windowsHide: true,
+        shell: false,
+    });
+    return !result.error && result.status === 0;
+}
+
+// PyTorch は 64 ビットの Python にしか入らない（32 ビットの Python が先に見つかる PC がある）。
+function is64BitPython(command, argsPrefix = []) {
+    const result = spawnSync(command, [...argsPrefix, '-c', 'import struct; print(struct.calcsize("P") * 8)'], {
+        cwd: getToolsRoot(),
+        encoding: 'utf-8',
+        windowsHide: true,
+        shell: false,
+    });
+    return !result.error && result.status === 0 && String(result.stdout || '').trim() === '64';
+}
+
+function parakeetTorchIndexUrl(settings: any = {}) {
+    const configured = String(settings.torchIndexUrl ?? '').trim();
+    if (configured) return configured === 'pypi' ? '' : configured;
+    return process.platform === 'darwin' ? '' : PARAKEET_TORCH_INDEX_URL;
+}
+
+async function ensureParakeetVenv(settings: any = {}) {
+    const configuredPython = String(settings.pythonPath || '').trim();
+    if (configuredPython) {
+        if (!probePythonCommand(configuredPython)) {
+            throw new Error(`設定されたParakeet用Pythonを起動できません: ${configuredPython}`);
+        }
+        if (!canImportParakeet(configuredPython)) {
+            throw new Error('設定されたPythonには torch / nemo_toolkit[asr] / silero-vad / transformers のどれかが入っていません。tools.parakeet.pythonPath を空にすると自動で準備します。');
+        }
+        return configuredPython;
+    }
+
+    const toolsRoot = getToolsRoot();
+    const venvDir = path.join(toolsRoot, 'parakeet-venv');
+    const venvPython = getVenvPythonPath(venvDir);
+    const markerPath = path.join(venvDir, '.mimi-installed');
+    const indexUrl = parakeetTorchIndexUrl(settings);
+    const marker = JSON.stringify({ torchIndexUrl: indexUrl, packages: PARAKEET_PACKAGES });
+
+    if (isExecutableFile(venvPython)) {
+        const version = getPythonVersion(venvPython);
+        if (!version || compareVersionNumbers(version, PARAKEET_MIN_PYTHON) < 0) {
+            console.warn('[tools] Parakeet用のPython環境を起動できない、または古いため作り直します。');
+            fs.rmSync(venvDir, { recursive: true, force: true });
+        } else if (readTextIfExists(markerPath) === marker && canImportParakeet(venvPython)) {
+            return venvPython;
+        }
+    }
+
+    if (settings.autoInstall === false) {
+        throw new Error('Parakeet のPythonパッケージが未準備です。tools.parakeet.autoInstall を true にするか、tools.parakeet.pythonPath に準備済みPythonを指定してください。');
+    }
+
+    if (!isExecutableFile(venvPython)) {
+        fs.rmSync(venvDir, { recursive: true, force: true });
+        const configuredBase = String(settings.basePythonPath || '').trim();
+        let base = configuredBase
+            ? resolveBasePythonCommand(configuredBase, PARAKEET_MIN_PYTHON)
+            : findSystemPython(PARAKEET_MIN_PYTHON);
+        if (base && !is64BitPython(base.command, base.argsPrefix)) {
+            if (configuredBase) throw new Error(`Parakeet には 64 ビットの Python が要ります: ${configuredBase}`);
+            console.log('[tools] 見つかった Python は 32 ビットなので、uv で 64 ビットの Python を入れて使います。');
+            base = null;
+        }
+        console.log('[tools] Parakeet用のPython環境を作ります。');
+        if (base) {
+            runChecked(base.command, [...base.argsPrefix, '-m', 'venv', venvDir], toolsRoot);
+        } else {
+            await createVenvWithUv(venvDir);
+        }
+        if (!isExecutableFile(venvPython)) {
+            throw new Error(`Parakeet用のPython環境を作れませんでした: ${venvDir}`);
+        }
+    }
+
+    const started = Date.now();
+    console.log(`[tools] Parakeet（PyTorch・NeMo・Silero VAD・transformers）を入れます。初回だけ約6GBを取り、10分ほどかかります: ${venvDir}`);
+    runChecked(venvPython, ['-m', 'pip', 'install', '--disable-pip-version-check', '--upgrade', 'pip'], toolsRoot);
+    const torchArgs = ['-m', 'pip', 'install', '--disable-pip-version-check', 'torch', 'torchaudio'];
+    if (indexUrl) torchArgs.push('--index-url', indexUrl);
+    runChecked(venvPython, torchArgs, toolsRoot);
+    runChecked(venvPython, ['-m', 'pip', 'install', '--disable-pip-version-check', ...PARAKEET_PACKAGES], toolsRoot);
+    if (!canImportParakeet(venvPython)) {
+        throw new Error('Parakeet のPythonパッケージを読み込めませんでした。上の pip の表示を確認してください。');
+    }
+    fs.writeFileSync(markerPath, marker, 'utf-8');
+    console.log(`[tools] Parakeet を準備しました（${formatElapsed(Date.now() - started)}）。`);
+    return venvPython;
+}
+
+async function resolveParakeet(settings: any = {}) {
+    ensureDir(getToolsRoot());
+    const pythonPath = await ensureParakeetVenv(settings);
+    const cacheDir = String(settings.cacheDir || '').trim()
+        ? path.resolve(String(settings.cacheDir).trim())
+        : path.join(getToolsRoot(), 'huggingface');
+    ensureDir(cacheDir);
+    return { pythonPath, cacheDir };
+}
+
 function positiveInt(value, fallback, min = 1, max = 256) {
     const parsed = Number.parseInt(String(value ?? ''), 10);
     if (!Number.isFinite(parsed) || parsed < min) return fallback;
@@ -1050,9 +1163,11 @@ module.exports = {
     resolveFfmpegTools,
     resolveNdlocrLite,
     resolveReazonK2,
+    resolveParakeet,
     resolveVibeVoiceAsr,
     // 試験用
     _internal: {
+        parakeetTorchIndexUrl,
         UV_VERSION,
         UV_PYTHON_VERSION,
         NDLOCR_LINES,
