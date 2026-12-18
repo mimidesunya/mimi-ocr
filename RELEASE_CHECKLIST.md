@@ -22,8 +22,8 @@
 - [ ] npm run stitch -- .\tests\fixtures\scanned\split_scan.pdf
 - [ ] npm run pdf-pages -- --pages 1-2 .\tests\fixtures\pdf\sample.pdf
 - [ ] npm run transcribe -- .\tests\fixtures\audio\meeting.m4a
-- [ ] npm run transcribe -- .\tests\fixtures\audio\meeting.wav --provider=reazon-k2 --postprocess-ai=off
-- [ ] npm run transcribe -- .\tests\fixtures\audio\meeting.wav --provider=reazon-k2 --postprocess-ai=gemini
+- [ ] npm run transcribe -- .\tests\fixtures\audio\meeting.wav --provider=parakeet --postprocess-ai=off
+- [ ] npm run transcribe -- .\tests\fixtures\audio\meeting.wav --provider=parakeet --postprocess-ai=gemini
 
 ## GUI Smoke Test
 
@@ -46,9 +46,8 @@
 - [ ] Python 3.11 以上が無い PC での `ndlocr-lite` 初回準備（uv が `uv`、Python 3.12 が `uv-python` に入る。`MIMI_TOOLS_IGNORE_SYSTEM_PYTHON=1` で PC の Python を探さずに試せる）
 - [ ] 前の版で GitHub 版の `ndlocr-lite` を取った外部ツール保存先から pip 版へ移る（依存パッケージを取り直さず、モデルは写す）
 - [ ] uv の版を上げたときは、`tool_resolver.ts` の `UV_RELEASE_ASSETS` の sha256 を配布元の `*.sha256` と照合
-- [ ] ReazonSpeech K2 / sherpa-onnx 初回準備
-- [ ] ReazonSpeech K2 モデル初回取得
-- [ ] Python 3.10 以上（ReazonSpeech K2）の確認
+- [ ] Parakeet の初回準備（`parakeet-venv` とモデルの取得）
+- [ ] `--provider=reazon-k2` を指定すると外した旨のエラーで止まること
 - [ ] ネットワーク失敗時の表示
 
 ## Output Safety

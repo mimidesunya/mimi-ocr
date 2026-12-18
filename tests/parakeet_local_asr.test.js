@@ -50,3 +50,10 @@ test('GUI keeps the Parakeet selection local by default', () => {
         postprocessAi: 'off',
     });
 });
+
+test('removed local providers stop with a message instead of switching engines', () => {
+    const { normalizeOptions } = require('../dist/src/transcribe_audio.js');
+    for (const provider of ['reazon-k2', 'vibevoice-asr']) {
+        assert.throws(() => normalizeOptions({ provider }), /--provider=parakeet/);
+    }
+});

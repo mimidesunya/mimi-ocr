@@ -115,26 +115,20 @@ CLI OCR の既定値です。通常は `app.defaults.json` 側に置き、ユー
 
 ### `transcription`
 
-音声認識 CLI の既定値です。通常は `app.defaults.json` 側に置き、ユーザーごとに変えたい場合だけ `config.json` で上書きします。Gemini / OpenAI のモデル名とAPIキーは `providers.openai` / `providers.gemini` から読みます。ReazonSpeech K2 は `tools.reazonK2` のPython環境、VibeVoice ASR は `tools.vibeVoiceAsr` のCPU専用ランタイムを使います。
+音声認識 CLI の既定値です。通常は `app.defaults.json` 側に置き、ユーザーごとに変えたい場合だけ `config.json` で上書きします。Gemini / OpenAI のモデル名とAPIキーは `providers.openai` / `providers.gemini` から読みます。Parakeet は `tools.parakeet` のPython環境を使います。
 
 GUIの「Gemini」「OpenAI」はプロバイダーだけを選択し、実行モデルにはそれぞれ`providers.gemini.transcriptionModel`、`providers.openai.transcriptionModel`を使います。設定画面で音声モデルを保存すると、次の実行から反映されます。
 
 | キー | 必須 | 説明 |
 | --- | --- | --- |
-| `provider` | 任意 | `gemini`、`openai`、`reazon-k2`、`vibevoice-asr`。既定は `gemini` |
+| `provider` | 任意 | `gemini`、`openai`、`parakeet`。既定は `gemini`（`reazon-k2`・`vibevoice-asr` は 2026-12 に外した） |
 | `language` | 任意 | 音声認識の言語。既定は `ja` |
 | `target` | 任意 | `general` または `houhi` |
 | `mode` | 任意 | `sync` または `batch` |
 | `batchSize` | 任意 | `batch` 時に同時処理する音声ファイル数 |
 | `autoRename` | 任意 | 変更前のファイル名と文字起こし内容から音声ファイル本体と出力Markdown名を自動生成するか |
 | `skipFormattedRename` | 任意 | 既に自動改名形式の音声ファイルは再判定せずスキップするか。既定は `false` |
-| `postprocessAi` | 任意 | Gemini 3.5 Transcribe / Reazon K2 / VibeVoice ASR の生起こしをAIで整え、内容から具体的な話者名・役職を推定するか。`auto` / `gemini` / `openai` / `off` |
-| `reazonLanguage` | 任意 | Reazon K2 の言語。`ja` / `ja-en` / `ja-en-mls-5k` |
-| `reazonDevice` | 任意 | Reazon K2 の実行デバイス。`cpu` / `cuda` / `coreml` |
-| `reazonPrecision` | 任意 | Reazon K2 の精度。`fp32` / `int8` / `int8-fp32` |
-| `reazonChunkSec` | 任意 | Reazon K2 に渡す音声チャンク秒数。既定は `25` |
-| `vibeVoiceThreads` | 任意 | VibeVoice ASR が使うCPUスレッド数。既定は `4` |
-| `vibeVoiceChunkSec` | 任意 | VibeVoice ASR に渡す音声チャンク秒数。既定は `1200`（20分） |
+| `postprocessAi` | 任意 | Gemini 3.5 Transcribe / Parakeet の生起こしをAIで整え、内容から具体的な話者名・役職を推定するか。`auto` / `gemini` / `openai` / `off` |
 | `silenceTrim.enabled` | 任意 | AIへ渡す前に無音区間をカットするか |
 | `silenceTrim.thresholdDb` | 任意 | 無音判定のしきい値 dB |
 | `silenceTrim.minSilenceSec` | 任意 | 無音とみなす最短秒数 |
@@ -170,45 +164,26 @@ ffmpeg / ffprobe は通常 `config.json` には書きません。PATH上の `ffm
 - `imageDpi` は既定で `300` です。大容量PDFでメモリ不足が出る場合は `200` 前後まで下げると安定しやすくなります。
 - 自動で入れるにはインターネット接続が要ります。PC に Python 3.11 以上が無ければ、uv で Python 3.12 を外部ツール保存先へ入れます。
 
-### `tools.reazonK2`
+### `tools.parakeet`
 
-`--provider=reazon-k2` で使う ReazonSpeech K2 / sherpa-onnx の設定です。標準値は `app.defaults.json` にあります。未指定の場合は外部ツール保存先に `reazon-k2-venv` を作り、`reazonspeech.k2.asr` と `sherpa-onnx` を自動インストールします。モデル本体は ReazonSpeech 側の Hugging Face 設定に従って取得され、既定では外部ツール保存先の `huggingface/` をキャッシュとして使います。
+`--provider=parakeet` で使う NVIDIA Parakeet（日本語）・Silero VAD・Nemotron-3-Diarization の設定です。標準値は `app.defaults.json` にあります。未指定の場合は外部ツール保存先に `parakeet-venv`（PyTorch・NeMo で約4GB）を作り、モデル（約3GB）を `huggingface` に取ります。
 
 | キー | 必須 | 説明 |
 | --- | --- | --- |
+| `model` | 任意 | 認識モデル。既定は `nvidia/parakeet-tdt_ctc-0.6b-ja` |
+| `device` | 任意 | `cuda` / `cpu`。既定は `cuda` |
+| `diarization` | 任意 | 話者分離をするか。既定は `true` |
+| `diarizationModel` | 任意 | 話者分離のモデル。既定は `nvidia/Nemotron-3-Diarization` |
+| `vadThreshold` | 任意 | 発話とみなすしきい値。小さいほど小さい声を拾う。既定は `0.3` |
+| `maxSegmentSec` | 任意 | 一度に認識する区間の最長秒数（5〜30）。既定は `20` |
+| `loudnorm` | 任意 | 認識の前に音量をそろえるか。既定は `true` |
 | `pythonPath` | 任意 | 準備済みPythonを使う場合のパス。指定時は自動インストールしません |
 | `basePythonPath` | 任意 | 自動 venv 作成に使うベースPython |
-| `language` | 任意 | `ja` / `ja-en` / `ja-en-mls-5k` |
-| `device` | 任意 | `cpu` / `cuda` / `coreml` |
-| `precision` | 任意 | `fp32` / `int8` / `int8-fp32` |
-| `chunkSeconds` | 任意 | Reazon K2 へ渡すチャンク秒数。既定は `25` |
+| `torchIndexUrl` | 任意 | PyTorch の取得元。空なら CUDA 13 版、`pypi` なら PyPI の版 |
 | `autoInstall` | 任意 | 未準備時に venv とパッケージを自動準備するか。既定は `true` |
 | `cacheDir` | 任意 | Hugging Face キャッシュの保存先 |
 
-Reazon K2 はローカルASRなので、`--postprocess-ai=off` なら音声内容をAI APIへ送りません。`auto` / `gemini` / `openai` を選ぶと、ローカルASR結果のテキストだけをAIへ渡し、話者、句読点、反訳書用JSONへ整えます。GUIの「補正モデル」またはCLIの `--postprocess-model` で、音声認識モデルとは別のChatモデルを選択できます。長い結果では全体の話者対応・固有名詞を先に解析し、補正文の出力だけを複数リクエストへ自動分割します。
-
-### `tools.vibeVoiceAsr`
-
-`--provider=vibevoice-asr` で使う [Microsoft VibeASR.cpp](https://github.com/microsoft/VibeASR.cpp) と [VibeVoice-ASR-BitNet](https://huggingface.co/microsoft/VibeVoice-ASR-BitNet) の設定です。7B Transformers版ではなく、量子化した1.5BモデルをCPUだけで動かします。GPU、CUDA、PyTorchは使いません。標準値は `app.defaults.json` にあります。
-
-未指定の場合、初回実行時に外部ツール保存先へ公式リポジトリを取得して `asr_stream_server` をビルドし、GGUFモデル2個（合計約1.7GB）を取得します。WindowsではCMakeとMinGW-w64（`gcc` / `g++` / `mingw32-make`）、macOS/LinuxではCMakeとGCCまたはClangが必要です。一度準備したランタイムとモデルは以後再利用します。
-
-| キー | 必須 | 説明 |
-| --- | --- | --- |
-| `binaryPath` | 任意 | ビルド済み `asr_stream_server` のパス。空なら自動準備 |
-| `vaeModelPath` | 任意 | `vibeasr-vae-encoder-i8_s.gguf` のパス。空なら自動取得 |
-| `lmModelPath` | 任意 | `vibeasr-lm-i2_s-embed-q6_k.gguf` のパス。空なら自動取得 |
-| `sourceDir` | 任意 | VibeASR.cppソース/ビルド先。空なら外部ツール保存先の `vibeasr-cpp` |
-| `modelDir` | 任意 | GGUFモデル保存先。空なら外部ツール保存先の `vibeasr-models/vibeasr` |
-| `modelId` | 任意 | GGUF取得元のHugging Faceモデルid。既定は `microsoft/VibeVoice-ASR-BitNet` |
-| `threads` | 任意 | 推論に使うCPUスレッド数。既定は `4` |
-| `chunkSeconds` | 任意 | 1回に渡す音声の長さ。既定は `1200`（20分）、範囲は60〜1200秒 |
-| `autoInstall` | 任意 | 未準備時にランタイムのビルドとモデル取得を行うか。既定は `true` |
-| `cCompiler` / `cxxCompiler` / `makePath` | 任意 | Windows自動ビルドで使うMinGWツールの明示パス |
-
-CPU版はチャンク単位のプレーンテキストを返し、音響的な話者分離や発言単位の正確なタイムスタンプは付けません。`postprocessAi=off` では話者を「話者不明」、時刻を各チャンクの開始時刻として保存します。`auto` / `gemini` / `openai` を選ぶとテキストをAIで発言単位に整形できますが、音声自体に基づく話者分離ではありません。
-
-Microsoftが公開しているBitNet版の評価表には英語・フランス語・イタリア語・韓国語・ポルトガル語・ベトナム語・中国語の結果が掲載されていますが、日本語評価は掲載されていません。日本語音声では出力を確認して利用してください。日本語を主対象にする場合は、既存のReazon K2もCPUローカルの選択肢です。
+Parakeet はローカルASRなので、`--postprocess-ai=off` なら音声内容をAI APIへ送りません。`auto` / `gemini` / `openai` を選ぶと、ローカルASR結果のテキストだけをAIへ渡して整えます。
 
 ### `tools.stitchEngine`
 

@@ -70,7 +70,9 @@ test('GUI cloud audio selections use configured models and migrate only known le
     assert.equal(normalizeAudioModelSelection('gemini:gemini-3.5-flash'), 'gemini:auto');
     assert.equal(normalizeAudioModelSelection('openai:gpt-4o-transcribe-diarize'), 'openai:auto');
     assert.equal(normalizeAudioModelSelection('gemini:explicit-future-model'), 'gemini:explicit-future-model');
-    assert.equal(normalizeAudioModelSelection('reazon-k2:ja-en:gemini'), 'reazon-k2:ja-en:gemini');
+    // 外したローカルの音声認識は、外へ送らないよう Parakeet・後処理 off に替える
+    assert.equal(normalizeAudioModelSelection('reazon-k2:ja-en:gemini'), 'parakeet:auto:off');
+    assert.equal(normalizeAudioModelSelection('vibevoice-asr:auto:off'), 'parakeet:auto:off');
 
     const original = {
         currentAudioModel: 'gemini:gemini-3.5-flash',

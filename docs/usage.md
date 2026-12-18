@@ -16,7 +16,7 @@
 
 - `OCR`: `AIのみ` / `ndlocr+AI` / `ndlocr-only`
 - `出力`: OCRまたは音声認識の `一般` / `法匪`
-- `音声モデル`: コンボボックスから `OpenAI` / `Gemini` / `Reazon K2` / `VibeVoice` の設定済みモデルを選択
+- `音声モデル`: コンボボックスから `OpenAI` / `Gemini` の設定済みモデル、または手元の GPU で動く `Parakeet` を選択
 - `補正モデル`: 音声認識後の全体補正に使うGemini / OpenAI Chatモデルをコンボボックスから選択
 - `OCRモデル`: OCRに使うGemini / Claude / OpenAIモデルをコンボボックスから選択
 - `Mode`: `バッチ` / `同期`
@@ -70,15 +70,15 @@ GUIの実行時モデル選択は、OCRモデル、音声モデル、全体補�
 npm run transcribe -- .\samples\meeting.m4a --target=houhi --provider=openai --model=gpt-4o-transcribe-diarize
 npm run transcribe -- .\samples\meeting.wav --target=general --provider=gemini --model=gemini-3.5-transcribe
 npm run transcribe -- .\samples\meeting.wav --provider=gemini --postprocess-ai=openai --postprocess-model=gpt-5.6-sol
-npm run transcribe -- .\samples\meeting.wav --provider=reazon-k2 --postprocess-ai=gemini
-npm run transcribe -- .\samples\meeting.wav --provider=reazon-k2 --postprocess-ai=off
+npm run transcribe -- .\samples\meeting.wav --provider=parakeet --postprocess-ai=gemini
+npm run transcribe -- .\samples\meeting.wav --provider=parakeet --postprocess-ai=off
 npm run transcribe -- .\samples\a.m4a .\samples\b.m4a --mode=batch --batch_size=2 --auto_rename
 npm run transcribe -- .\samples\meeting.m4a --context-text "登場人物: 田中、佐藤。会社名: ミミデスニャ株式会社。"
 npm run transcribe -- .\samples\meeting.m4a --trim_silence
 ```
 
 `--mode=batch` は複数の音声ファイルを `--batch_size` ごとに並列処理します。`--auto_rename` を付けると、変更前のファイル名と文字起こし内容を併せて `YYYY-MM-DD_反訳書_表題` または `YYYY-MM-DD_音声認識_表題` の stem を作り、音声ファイル本体とMarkdownを同名に揃えます。元ファイル名の日付や件名は候補として扱い、内容と矛盾する場合は内容を優先します。付けない場合は元音声ファイル名ベースです。
-`--provider=reazon-k2` は ReazonSpeech K2 / sherpa-onnx をローカル実行します。既定では ffmpeg で短い 16kHz mono WAV チャンクへ分割してから認識し、`--postprocess-ai=auto|gemini|openai|off` でAI後処理の有無を選びます。AI後処理ではローカルASR結果を発言単位JSONへ整え、既存の Markdown / 反訳書生成へ渡します。
+`--provider=parakeet` は Parakeet（日本語）を手元の NVIDIA GPU で動かし、Silero VAD で発話に切って、Nemotron-3-Diarization で話者を分けます。`--postprocess-ai=auto|gemini|openai|off` でAI後処理の有無を選びます。AI後処理ではローカルASR結果を発言単位JSONへ整え、既存の Markdown / 反訳書生成へ渡します。
 
 AIを使用する処理では、実行開始時またはAI呼び出し時にプロバイダー名と実効モデル名をコンソールへ表示します。`ndlocr-only` などAIを使わない処理では「AI: 使用しない」と表示します。
 音声認識は既存の Markdown が現在のモデル・Chat API全体補正・出力要件を満たす場合、OCRと同様にAPI処理をスキップします。旧版の一般モード出力に話者IDや開始／終了時刻がない場合、または補正プロバイダー／モデルを変更した場合は再認識し、旧Markdownを `*_旧結果.md` として退避します。mimi-ocrの設定メタデータがない手編集Markdownは再認識で置き換えません。
@@ -122,8 +122,8 @@ OCR のプロンプト（画像、ndlocr-lite の後の整形、Word・PowerPoin
 | オプション | 説明 |
 | --- | --- |
 | `--target houhi\|general` | 反訳書形式か一般形式を切り替える |
-| `--provider openai\|gemini\|reazon-k2` | 音声認識プロバイダーを選ぶ |
-| `--model <model>` | `gpt-4o-transcribe-diarize`、`gemini-3.5-transcribe`、Reazonの `ja` など |
+| `--provider openai\|gemini\|parakeet` | 音声認識プロバイダーを選ぶ |
+| `--model <model>` | `gpt-4o-transcribe-diarize`、`gemini-3.5-transcribe`、`nvidia/parakeet-tdt_ctc-0.6b-ja` など |
 | `--mode sync\|batch` | 逐次処理か、複数ファイルのバッチ並列処理かを選ぶ |
 | `--batch_size <n>` | バッチ並列処理時に同時処理する音声ファイル数 |
 | `--auto_rename` | 内容から音声ファイル本体と出力Markdown名を自動生成する |
@@ -137,12 +137,8 @@ OCR のプロンプト（画像、ndlocr-lite の後の整形、Word・PowerPoin
 | `--silence_threshold_db <n>` | 無音判定のしきい値 dB |
 | `--min_silence_sec <n>` | 無音とみなす最短秒数 |
 | `--silence_padding_sec <n>` | カット時に前後へ残す余白秒数 |
-| `--postprocess-ai auto\|gemini\|openai\|off` | Gemini 3.5 Transcribe / Reazon K2 / VibeVoice ASR の生起こしをAIで整形し、内容から具体的な話者名・役職を推定するか |
+| `--postprocess-ai auto\|gemini\|openai\|off` | Gemini 3.5 Transcribe / Parakeet の生起こしをAIで整形し、内容から具体的な話者名・役職を推定するか |
 | `--postprocess-model <model>` | 全体補正に使うChatモデル。`--postprocess-ai=gemini` または `openai` と併用する |
-| `--reazon-language ja\|ja-en\|ja-en-mls-5k` | Reazon K2 のモデル言語 |
-| `--reazon-device cpu\|cuda\|coreml` | Reazon K2 / sherpa-onnx の実行デバイス |
-| `--reazon-precision fp32\|int8\|int8-fp32` | Reazon K2 のモデル精度 |
-| `--reazon-chunk-sec <n>` | Reazon K2 に渡す音声チャンク秒数。既定は `25` |
 
 GUIの選択状態は自動保存され、次回起動時に前回のツール、AI、モード、コンテキスト、無音カットなどの状態を復元します。
 

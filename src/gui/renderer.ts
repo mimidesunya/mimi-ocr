@@ -181,7 +181,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 {
                     title: '主な設定',
                     items: [
-                        '音声モデルのコンボボックスで、Gemini、OpenAI、Reazon K2、Parakeet、VibeVoiceを選びます。',
+                        '音声モデルのコンボボックスで、Gemini、OpenAI、Parakeet（手元のNVIDIA GPU）を選びます。',
                         '出力は、ふつうの議事録なら「一般」、反訳書風にしたいなら「法匪」を選びます。',
                         '「Chat APIで全体補正」をOnにすると、書き起こし完了後に全文の文脈を確認し、話者名・誤字・句読点をまとめて補正します。補正モデルは音声モデルとは別のコンボボックスで選べます。',
                         '無音カットをOnにすると、長い沈黙を先に短くしてからAIへ送ります。',
@@ -471,8 +471,6 @@ document.addEventListener('DOMContentLoaded', () => {
         const claude = providers.claude || {};
         const ndlocrLite = config?.tools?.ndlocrLite || {};
         const stitchEngine = config?.tools?.stitchEngine || {};
-        const reazonK2 = config?.tools?.reazonK2 || {};
-        const vibeVoiceAsr = config?.tools?.vibeVoiceAsr || {};
         const toolsRootDir = config?.tools?.rootDir || '';
 
         const modelCandidates = Array.isArray(userGemini.chatModels) && userGemini.chatModels.length > 0
@@ -505,14 +503,6 @@ document.addEventListener('DOMContentLoaded', () => {
         setInputValue('cfgStitchImageDpi', stitchEngine.imageDpi === 'auto' ? 'auto' : positiveInt(stitchEngine.imageDpi, 300, 72, 600));
         setInputValue('cfgStitchPdfImageFormat', pdfImageFormat(stitchEngine.pdfImageFormat));
         setInputValue('cfgStitchJpegQuality', positiveNumber(stitchEngine.jpegQuality, 0.86, 0.1, 0.98));
-        setInputValue('cfgReazonPythonPath', reazonK2.pythonPath || '');
-        setInputValue('cfgReazonLanguage', reazonK2.language || 'ja');
-        setInputValue('cfgReazonDevice', reazonK2.device || 'cpu');
-        setInputValue('cfgReazonPrecision', reazonK2.precision || 'fp32');
-        setInputValue('cfgReazonChunkSec', positiveNumber(reazonK2.chunkSeconds, 25, 5, 120));
-        setInputValue('cfgVibeVoiceBinaryPath', vibeVoiceAsr.binaryPath || '');
-        setInputValue('cfgVibeVoiceThreads', positiveInt(vibeVoiceAsr.threads, 4, 1, 256));
-        setInputValue('cfgVibeVoiceChunkSec', positiveNumber(vibeVoiceAsr.chunkSeconds, 1200, 60, 1200));
     }
 
     function configuredModelList(modelOptions: any, provider: string) {
@@ -564,20 +554,10 @@ document.addEventListener('DOMContentLoaded', () => {
         clearElement(audioModelSelect);
         appendProviderModelGroup(audioModelSelect, audioValues, 'gemini', 'Gemini', configuredModelList(transcriptionModels, 'gemini'), '設定の音声モデル');
         appendProviderModelGroup(audioModelSelect, audioValues, 'openai', 'OpenAI', configuredModelList(transcriptionModels, 'openai'), '設定の音声モデル');
-        const reazonGroup = document.createElement('optgroup');
-        reazonGroup.label = 'Reazon K2（ローカル）';
-        appendModelOption(reazonGroup, audioValues, 'reazon-k2:ja:auto', '日本語');
-        appendModelOption(reazonGroup, audioValues, 'reazon-k2:ja-en:auto', '日本語・英語');
-        appendModelOption(reazonGroup, audioValues, 'reazon-k2:ja-en-mls-5k:auto', '日本語・英語（MLS 5k）');
-        audioModelSelect.appendChild(reazonGroup);
         const parakeetGroup = document.createElement('optgroup');
         parakeetGroup.label = 'Parakeet（ローカル・NVIDIA GPU）';
         appendModelOption(parakeetGroup, audioValues, 'parakeet:auto:off', '日本語・話者分離つき');
         audioModelSelect.appendChild(parakeetGroup);
-        const localGroup = document.createElement('optgroup');
-        localGroup.label = 'VibeVoice（ローカル）';
-        appendModelOption(localGroup, audioValues, 'vibevoice-asr:auto:off', 'VibeVoice ASR（CPU）');
-        audioModelSelect.appendChild(localGroup);
         preserveSavedModelOption(audioModelSelect, audioValues, normalizedAudio, normalizedAudio);
         currentAudioModel = normalizedAudio;
         audioModelSelect.value = currentAudioModel;
@@ -628,8 +608,6 @@ document.addEventListener('DOMContentLoaded', () => {
         const defaultProviders = defaults.providers || {};
         const defaultTools = defaults.tools || {};
         const previousTools = isPlainObject(previousUser.tools) ? previousUser.tools : {};
-        const previousVibeVoice = isPlainObject(previousTools.vibeVoiceAsr) ? previousTools.vibeVoiceAsr : {};
-        const defaultVibeVoice = isPlainObject(defaultTools.vibeVoiceAsr) ? defaultTools.vibeVoiceAsr : {};
 
         const config: any = {
             providers: {},
@@ -703,31 +681,8 @@ document.addEventListener('DOMContentLoaded', () => {
             pdfImageFormat: pdfImageFormat(inputValue('cfgStitchPdfImageFormat')),
             jpegQuality: positiveNumber(inputValue('cfgStitchJpegQuality'), 0.86, 0.1, 0.98),
         };
-        const reazonK2 = {
-            pythonPath: inputValue('cfgReazonPythonPath'),
-            basePythonPath: '',
-            language: normalizeReazonLanguage(inputValue('cfgReazonLanguage')),
-            device: normalizeReazonDevice(inputValue('cfgReazonDevice')),
-            precision: normalizeReazonPrecision(inputValue('cfgReazonPrecision')),
-            chunkSeconds: positiveNumber(inputValue('cfgReazonChunkSec'), 25, 5, 120),
-            autoInstall: true,
-            cacheDir: '',
-        };
-        const vibeVoiceAsr = {
-            binaryPath: inputValue('cfgVibeVoiceBinaryPath'),
-            vaeModelPath: previousVibeVoice.vaeModelPath || defaultVibeVoice.vaeModelPath || '',
-            lmModelPath: previousVibeVoice.lmModelPath || defaultVibeVoice.lmModelPath || '',
-            sourceDir: previousVibeVoice.sourceDir || defaultVibeVoice.sourceDir || '',
-            modelDir: previousVibeVoice.modelDir || defaultVibeVoice.modelDir || '',
-            modelId: previousVibeVoice.modelId || defaultVibeVoice.modelId || 'microsoft/VibeVoice-ASR-BitNet',
-            threads: positiveInt(inputValue('cfgVibeVoiceThreads'), 4, 1, 256),
-            chunkSeconds: positiveNumber(inputValue('cfgVibeVoiceChunkSec'), 1200, 60, 1200),
-            autoInstall: previousVibeVoice.autoInstall !== false,
-            cCompiler: previousVibeVoice.cCompiler || defaultVibeVoice.cCompiler || '',
-            cxxCompiler: previousVibeVoice.cxxCompiler || defaultVibeVoice.cxxCompiler || '',
-            makePath: previousVibeVoice.makePath || defaultVibeVoice.makePath || '',
-        };
         const tools: any = {};
+        // reazonK2・vibeVoiceAsr は外した音声認識の設定なので、保存のときに落とす。
         Object.entries(previousTools).forEach(([key, value]) => {
             if (key !== 'rootDir' && key !== 'ndlocrLite' && key !== 'stitchEngine' && key !== 'reazonK2' && key !== 'vibeVoiceAsr') {
                 tools[key] = value;
@@ -742,12 +697,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (!deepEqual(stitchEngine, defaultTools.stitchEngine || {})) {
             tools.stitchEngine = stitchEngine;
-        }
-        if (!deepEqual(reazonK2, defaultTools.reazonK2 || {})) {
-            tools.reazonK2 = reazonK2;
-        }
-        if (!deepEqual(vibeVoiceAsr, defaultTools.vibeVoiceAsr || {})) {
-            tools.vibeVoiceAsr = vibeVoiceAsr;
         }
         if (Object.keys(tools).length > 0) {
             config.tools = tools;
@@ -1741,21 +1690,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function parseAudioModel(value: string) {
         return audioModelState.parseAudioModelSelection(value);
-    }
-
-    function normalizeReazonLanguage(value: string) {
-        const text = String(value || '').trim().toLowerCase();
-        return text === 'ja-en' || text === 'ja-en-mls-5k' ? text : 'ja';
-    }
-
-    function normalizeReazonDevice(value: string) {
-        const text = String(value || '').trim().toLowerCase();
-        return text === 'cuda' || text === 'coreml' ? text : 'cpu';
-    }
-
-    function normalizeReazonPrecision(value: string) {
-        const text = String(value || '').trim().toLowerCase();
-        return text === 'int8' || text === 'int8-fp32' ? text : 'fp32';
     }
 
     // ---- IPC ログ受信 ----

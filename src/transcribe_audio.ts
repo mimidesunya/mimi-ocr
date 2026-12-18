@@ -2,7 +2,7 @@
  * 音声ファイルを発言者分離つき Markdown に変換します。
  *
  * 使い方:
- *   node src/transcribe_audio.js --target=general|houhi --provider=openai|gemini|reazon-k2|parakeet|vibevoice-asr --mode=sync|batch --model=MODEL <音声ファイル...>
+ *   node src/transcribe_audio.js --target=general|houhi --provider=openai|gemini|parakeet --mode=sync|batch --model=MODEL <音声ファイル...>
  */
 const fs = require('fs');
 const os = require('os');
@@ -25,7 +25,7 @@ const {
     parseTimestamp,
     formatTimestamp,
 } = require('./lib/audio_silence');
-const { resolveFfmpegTools, resolveReazonK2, resolveParakeet, resolveVibeVoiceAsr } = require('./lib/tool_resolver');
+const { resolveFfmpegTools, resolveParakeet } = require('./lib/tool_resolver');
 
 const SUPPORTED_AUDIO_EXTENSIONS = new Set([
     '.mp3',
@@ -44,7 +44,6 @@ const SUPPORTED_AUDIO_EXTENSIONS = new Set([
 const DEFAULT_OPENAI_MODEL = 'gpt-4o-transcribe-diarize';
 const GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 const DEFAULT_GEMINI_MODEL = GEMINI_TRANSCRIBE_MODEL;
-const DEFAULT_REAZON_K2_MODEL = 'ja';
 const DEFAULT_PROVIDER = 'gemini';
 const DEFAULT_TARGET = 'general';
 const OPENAI_MAX_AUDIO_BYTES = 25 * 1024 * 1024;
@@ -75,22 +74,14 @@ const GEMINI_TRANSCRIBE_REGRESSION_ATTEMPTS = 3;
 // slightly different cut of the same speech does get speaker labels. Treat a
 // response whose words carry no speaker at all as a single-speaker recording.
 const GEMINI_TRANSCRIBE_SINGLE_SPEAKER_ID = 'spk:0';
-const REAZON_K2_DEFAULT_CHUNK_SEC = 25;
-const REAZON_K2_MIN_CHUNK_SEC = 5;
-const REAZON_K2_MAX_CHUNK_SEC = 120;
 // Parakeet: NVIDIA の日本語 Parakeet-TDT-CTC（NeMo）を GPU で。音量をそろえ、Silero VAD で発話に切り、
-// Nemotron-3-Diarization で話者を分ける。2026-12 の試験で K2 より小さい声を落とさず、話者も分けられた。
+// Nemotron-3-Diarization で話者を分ける。2026-12 の試験で ReazonSpeech K2 より小さい声を落とさず、話者も分けられた。
 const DEFAULT_PARAKEET_MODEL = 'nvidia/parakeet-tdt_ctc-0.6b-ja';
 const DEFAULT_PARAKEET_DIARIZATION_MODEL = 'nvidia/Nemotron-3-Diarization';
 const PARAKEET_DEFAULT_VAD_THRESHOLD = 0.3;
 const PARAKEET_DEFAULT_MAX_SEGMENT_SEC = 20;
 const PARAKEET_MIN_SEGMENT_SEC = 5;
 const PARAKEET_MAX_SEGMENT_SEC = 30;
-const DEFAULT_VIBEVOICE_MODEL = 'microsoft/VibeVoice-ASR-BitNet';
-const VIBEVOICE_DEFAULT_CHUNK_SEC = 1200;
-const VIBEVOICE_MIN_CHUNK_SEC = 60;
-const VIBEVOICE_MAX_CHUNK_SEC = 1200;
-const VIBEVOICE_DEFAULT_THREADS = 4;
 const TRANSCRIPT_NAMING_EXCERPT_CHARS = 2000;
 const TRANSCRIPT_AUTO_RENAME_PATTERN = /^\d{4}-\d{2}-\d{2}_(?:音声認識|反訳書)_.+$/;
 const TRANSCRIPT_POSTPROCESS_SINGLE_PASS_MAX_ITEMS = 50;
@@ -142,9 +133,7 @@ type TranscriptionOptions = {
     postprocessAi: string;
     postprocessModel?: string;
     silenceTrim: Record<string, any>;
-    reazonK2: Record<string, any>;
     parakeet: Record<string, any>;
-    vibeVoiceAsr: Record<string, any>;
     openaiApiKey?: string;
     openaiBaseUrl?: string;
     openaiChatModel?: string;
@@ -229,36 +218,6 @@ function parseArgs(argv: string[]) {
             options.postprocessModel = readValue(arg);
         } else if (arg.startsWith('--postprocess_model=')) {
             options.postprocessModel = arg.slice('--postprocess_model='.length).trim();
-        } else if (arg.startsWith('--reazon-language=')) {
-            options.reazonLanguage = arg.slice('--reazon-language='.length).trim();
-        } else if (arg === '--reazon-language' || arg === '--reazon_language') {
-            options.reazonLanguage = readValue(arg);
-        } else if (arg.startsWith('--reazon_language=')) {
-            options.reazonLanguage = arg.slice('--reazon_language='.length).trim();
-        } else if (arg.startsWith('--reazon-device=')) {
-            options.reazonDevice = arg.slice('--reazon-device='.length).trim();
-        } else if (arg === '--reazon-device' || arg === '--reazon_device') {
-            options.reazonDevice = readValue(arg);
-        } else if (arg.startsWith('--reazon_device=')) {
-            options.reazonDevice = arg.slice('--reazon_device='.length).trim();
-        } else if (arg.startsWith('--reazon-precision=')) {
-            options.reazonPrecision = arg.slice('--reazon-precision='.length).trim();
-        } else if (arg === '--reazon-precision' || arg === '--reazon_precision') {
-            options.reazonPrecision = readValue(arg);
-        } else if (arg.startsWith('--reazon_precision=')) {
-            options.reazonPrecision = arg.slice('--reazon_precision='.length).trim();
-        } else if (arg.startsWith('--reazon-chunk-sec=')) {
-            options.reazonChunkSec = arg.slice('--reazon-chunk-sec='.length).trim();
-        } else if (arg === '--reazon-chunk-sec' || arg === '--reazon_chunk_sec') {
-            options.reazonChunkSec = readValue(arg);
-        } else if (arg.startsWith('--reazon_chunk_sec=')) {
-            options.reazonChunkSec = arg.slice('--reazon_chunk_sec='.length).trim();
-        } else if (arg.startsWith('--reazon-python=')) {
-            options.reazonPython = arg.slice('--reazon-python='.length).trim();
-        } else if (arg === '--reazon-python' || arg === '--reazon_python') {
-            options.reazonPython = readValue(arg);
-        } else if (arg.startsWith('--reazon_python=')) {
-            options.reazonPython = arg.slice('--reazon_python='.length).trim();
         } else if (arg.startsWith('--parakeet-device=')) {
             options.parakeetDevice = arg.slice('--parakeet-device='.length).trim();
         } else if (arg === '--parakeet-device' || arg === '--parakeet_device') {
@@ -279,18 +238,6 @@ function parseArgs(argv: string[]) {
             options.vadThreshold = readValue(arg);
         } else if (arg.startsWith('--loudnorm=')) {
             options.loudnorm = arg.slice('--loudnorm='.length).trim();
-        } else if (arg.startsWith('--vibevoice-threads=')) {
-            options.vibevoiceThreads = arg.slice('--vibevoice-threads='.length).trim();
-        } else if (arg === '--vibevoice-threads' || arg === '--vibevoice_threads') {
-            options.vibevoiceThreads = readValue(arg);
-        } else if (arg.startsWith('--vibevoice_threads=')) {
-            options.vibevoiceThreads = arg.slice('--vibevoice_threads='.length).trim();
-        } else if (arg.startsWith('--vibevoice-chunk-sec=')) {
-            options.vibevoiceChunkSec = arg.slice('--vibevoice-chunk-sec='.length).trim();
-        } else if (arg === '--vibevoice-chunk-sec' || arg === '--vibevoice_chunk_sec') {
-            options.vibevoiceChunkSec = readValue(arg);
-        } else if (arg.startsWith('--vibevoice_chunk_sec=')) {
-            options.vibevoiceChunkSec = arg.slice('--vibevoice_chunk_sec='.length).trim();
         } else if (arg === '--trim_silence' || arg === '--trim-silence') {
             options.trimSilence = true;
         } else if (arg === '--no_trim_silence' || arg === '--no-trim-silence') {
@@ -317,14 +264,14 @@ function parseArgs(argv: string[]) {
     return { options, files };
 }
 
+// 2026-12 に外したローカルの音声認識。指定されたら黙って別の道具に替えず、止めて知らせる。
+const REMOVED_LOCAL_PROVIDERS = new Set(['reazon', 'reazon-k2', 'reazonspeech', 'sherpa', 'sherpa-onnx', 'vibevoice', 'vibevoice-asr', 'vibevoiceasr', 'vibevoice-bitnet', 'vibeasr']);
+
 function normalizeProvider(value: any) {
     const text = String(value || '').toLowerCase().trim();
     if (text === 'gemini') return 'gemini';
-    if (text === 'reazon' || text === 'reazon-k2' || text === 'reazonspeech' || text === 'sherpa' || text === 'sherpa-onnx') {
-        return 'reazon-k2';
-    }
-    if (text === 'vibevoice' || text === 'vibevoice-asr' || text === 'vibevoiceasr' || text === 'vibevoice-bitnet' || text === 'vibeasr') {
-        return 'vibevoice-asr';
+    if (REMOVED_LOCAL_PROVIDERS.has(text)) {
+        throw new Error(`音声認識プロバイダー ${text} は外しました（ReazonSpeech K2 と VibeVoice-ASR は、試験で Parakeet より小さい声を落とした・言っていない語を作ったため）。手元で書き起こすときは --provider=parakeet を使ってください。`);
     }
     if (text === 'parakeet' || text === 'parakeet-ja' || text === 'nemo') {
         return 'parakeet';
@@ -351,24 +298,6 @@ function normalizePostprocessAi(value: any) {
     if (text === 'openai') return 'openai';
     if (text === 'off' || text === 'none' || text === 'false' || text === 'no') return 'off';
     return 'auto';
-}
-
-function normalizeReazonLanguage(value: any) {
-    const text = String(value || '').toLowerCase().trim();
-    if (text === 'ja-en' || text === 'ja-en-mls-5k') return text;
-    return 'ja';
-}
-
-function normalizeReazonDevice(value: any) {
-    const text = String(value || '').toLowerCase().trim();
-    if (text === 'cuda' || text === 'coreml') return text;
-    return 'cpu';
-}
-
-function normalizeReazonPrecision(value: any) {
-    const text = String(value || '').toLowerCase().trim();
-    if (text === 'int8' || text === 'int8-fp32') return text;
-    return 'fp32';
 }
 
 function normalizeContextText(cliOptions: Record<string, string | boolean>, transcription: Record<string, any>) {
@@ -409,8 +338,6 @@ function normalizeOptions(cliOptions: Record<string, string | boolean>): Transcr
     const transcription = config.transcription || {};
     const openai = getProviderConfig('openai') || {};
     const gemini = getProviderConfig('gemini') || {};
-    const reazonK2Config = config.tools?.reazonK2 || {};
-    const vibeVoiceConfig = config.tools?.vibeVoiceAsr || {};
     const parakeetConfig = config.tools?.parakeet || {};
     const provider = normalizeProvider(cliOptions.provider || transcription.provider || DEFAULT_PROVIDER);
     const target = normalizeTarget(cliOptions.target || transcription.target || DEFAULT_TARGET);
@@ -423,14 +350,9 @@ function normalizeOptions(cliOptions: Record<string, string | boolean>): Transcr
         : transcription.skipFormattedRename === true;
     const providerModel = provider === 'gemini'
         ? gemini.transcriptionModel || DEFAULT_GEMINI_MODEL
-        : provider === 'reazon-k2'
-            ? transcription.reazonLanguage || reazonK2Config.language || DEFAULT_REAZON_K2_MODEL
-            : provider === 'vibevoice-asr'
-                ? vibeVoiceConfig.modelId || DEFAULT_VIBEVOICE_MODEL
-                : provider === 'parakeet'
-                    ? transcription.parakeetModel || parakeetConfig.model || DEFAULT_PARAKEET_MODEL
-                    : openai.transcriptionModel || DEFAULT_OPENAI_MODEL;
-    const reazonLanguage = normalizeReazonLanguage(cliOptions.reazonLanguage || cliOptions.model || transcription.reazonLanguage || reazonK2Config.language || providerModel);
+        : provider === 'parakeet'
+            ? transcription.parakeetModel || parakeetConfig.model || DEFAULT_PARAKEET_MODEL
+            : openai.transcriptionModel || DEFAULT_OPENAI_MODEL;
     const cliModelRaw = String(cliOptions.model || '').trim();
     const cliModel = cliModelRaw && cliModelRaw.toLowerCase() !== 'auto' ? cliModelRaw : '';
     const postprocessAi = normalizePostprocessAi(cliOptions.postprocessAi || transcription.postprocessAi || 'auto');
@@ -454,17 +376,6 @@ function normalizeOptions(cliOptions: Record<string, string | boolean>): Transcr
         postprocessAi,
         postprocessModel: postprocessModel || undefined,
         silenceTrim: normalizeSilenceTrimOptions(cliOptions, transcription, config),
-        reazonK2: {
-            language: reazonLanguage,
-            device: normalizeReazonDevice(cliOptions.reazonDevice || transcription.reazonDevice || reazonK2Config.device || 'cpu'),
-            precision: normalizeReazonPrecision(cliOptions.reazonPrecision || transcription.reazonPrecision || reazonK2Config.precision || 'fp32'),
-            chunkSeconds: parseNumberOption(cliOptions.reazonChunkSec || transcription.reazonChunkSec || reazonK2Config.chunkSeconds, REAZON_K2_DEFAULT_CHUNK_SEC, REAZON_K2_MIN_CHUNK_SEC, REAZON_K2_MAX_CHUNK_SEC),
-            pythonPath: String(cliOptions.reazonPython || reazonK2Config.pythonPath || '').trim(),
-            basePythonPath: String(reazonK2Config.basePythonPath || '').trim(),
-            autoInstall: reazonK2Config.autoInstall !== false,
-            cacheDir: String(reazonK2Config.cacheDir || '').trim(),
-            packageSpec: String(reazonK2Config.packageSpec || '').trim(),
-        },
         parakeet: {
             device: normalizeParakeetDevice(cliOptions.parakeetDevice || transcription.parakeetDevice || parakeetConfig.device || 'cuda'),
             diarization: normalizeOnOff(cliOptions.diarize ?? transcription.diarization ?? parakeetConfig.diarization, true),
@@ -477,21 +388,6 @@ function normalizeOptions(cliOptions: Record<string, string | boolean>): Transcr
             torchIndexUrl: String(parakeetConfig.torchIndexUrl || '').trim(),
             autoInstall: parakeetConfig.autoInstall !== false,
             cacheDir: String(parakeetConfig.cacheDir || '').trim(),
-        },
-        vibeVoiceAsr: {
-            modelId: String(vibeVoiceConfig.modelId || DEFAULT_VIBEVOICE_MODEL).trim(),
-            threads: parsePositiveInt(cliOptions.vibevoiceThreads || transcription.vibeVoiceThreads || vibeVoiceConfig.threads, VIBEVOICE_DEFAULT_THREADS, 1, 256),
-            chunkSeconds: parseNumberOption(cliOptions.vibevoiceChunkSec || transcription.vibeVoiceChunkSec || vibeVoiceConfig.chunkSeconds, VIBEVOICE_DEFAULT_CHUNK_SEC, VIBEVOICE_MIN_CHUNK_SEC, VIBEVOICE_MAX_CHUNK_SEC),
-            autoInstall: vibeVoiceConfig.autoInstall !== false,
-            binaryPath: String(vibeVoiceConfig.binaryPath || '').trim(),
-            vaeModelPath: String(vibeVoiceConfig.vaeModelPath || '').trim(),
-            lmModelPath: String(vibeVoiceConfig.lmModelPath || '').trim(),
-            sourceDir: String(vibeVoiceConfig.sourceDir || '').trim(),
-            modelDir: String(vibeVoiceConfig.modelDir || '').trim(),
-            cCompiler: String(vibeVoiceConfig.cCompiler || '').trim(),
-            cxxCompiler: String(vibeVoiceConfig.cxxCompiler || '').trim(),
-            makePath: String(vibeVoiceConfig.makePath || '').trim(),
-            buildThreads: vibeVoiceConfig.buildThreads,
         },
         openaiApiKey: openai.apiKey || process.env.OPENAI_API_KEY,
         openaiBaseUrl: openai.baseUrl || 'https://api.openai.com/v1/chat/completions',
@@ -578,8 +474,6 @@ async function fetchWithRetry(label: string, requestFactory: () => Promise<Respo
 
 function defaultModelForProvider(provider: string) {
     if (provider === 'gemini') return DEFAULT_GEMINI_MODEL;
-    if (provider === 'reazon-k2') return DEFAULT_REAZON_K2_MODEL;
-    if (provider === 'vibevoice-asr') return DEFAULT_VIBEVOICE_MODEL;
     if (provider === 'parakeet') return DEFAULT_PARAKEET_MODEL;
     return DEFAULT_OPENAI_MODEL;
 }
@@ -1011,256 +905,15 @@ async function createGeminiAudioChunks(
     };
 }
 
-async function createReazonAudioChunks(filePath: string, options: TranscriptionOptions) {
-    const durationSec = await getAudioDurationSeconds(filePath, options.silenceTrim);
-    const chunkSeconds = parseNumberOption(options.reazonK2?.chunkSeconds, REAZON_K2_DEFAULT_CHUNK_SEC, REAZON_K2_MIN_CHUNK_SEC, REAZON_K2_MAX_CHUNK_SEC);
-    const ffmpeg = await getFfmpegPathForTranscription(options);
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mimi-ocr-reazon-k2-'));
-    const chunks: any[] = [];
-
-    const ranges: { startSec: number; durationSec: number }[] = [];
-    if (durationSec && durationSec > 0) {
-        for (let startSec = 0; startSec < durationSec - 0.05; startSec += chunkSeconds) {
-            ranges.push({ startSec, durationSec: Math.min(chunkSeconds, durationSec - startSec) });
-        }
-    } else {
-        ranges.push({ startSec: 0, durationSec: 0 });
-    }
-
-    try {
-        for (let i = 0; i < ranges.length; i++) {
-            const range = ranges[i];
-            const chunkPath = path.join(tempDir, `reazon-${String(i + 1).padStart(4, '0')}.wav`);
-            const args = [
-                '-y',
-                '-hide_banner',
-                '-nostdin',
-                '-ss', range.startSec.toFixed(3),
-            ];
-            if (range.durationSec > 0) {
-                args.push('-t', range.durationSec.toFixed(3));
-            }
-            args.push(
-                '-i', filePath,
-                '-vn',
-                '-ac', '1',
-                '-ar', '16000',
-                '-c:a', 'pcm_s16le',
-                chunkPath,
-            );
-            await runProcess(ffmpeg, args);
-            chunks.push({
-                audioPath: chunkPath,
-                startSec: range.startSec,
-                durationSec: range.durationSec,
-                bytes: fs.existsSync(chunkPath) ? fs.statSync(chunkPath).size : 0,
-                temporary: true,
-            });
-        }
-    } catch (err) {
-        for (const chunk of chunks) removeFileQuietly(chunk.audioPath);
-        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_cleanupError) {}
-        throw err;
-    }
-
-    return {
-        chunks,
-        cleanup: () => {
-            for (const chunk of chunks) removeFileQuietly(chunk.audioPath);
-            try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_err) {}
-        },
-    };
-}
-
-async function createVibeVoiceAudioChunks(filePath: string, options: TranscriptionOptions) {
-    const durationSec = await getAudioDurationSeconds(filePath, options.silenceTrim);
-    const chunkSeconds = parseNumberOption(options.vibeVoiceAsr?.chunkSeconds, VIBEVOICE_DEFAULT_CHUNK_SEC, VIBEVOICE_MIN_CHUNK_SEC, VIBEVOICE_MAX_CHUNK_SEC);
-    const ffmpeg = await getFfmpegPathForTranscription(options);
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mimi-ocr-vibevoice-'));
-    const chunks: any[] = [];
-
-    const ranges: { startSec: number; durationSec: number }[] = [];
-    if (durationSec && durationSec > 0) {
-        for (let startSec = 0; startSec < durationSec - 0.05; startSec += chunkSeconds) {
-            ranges.push({ startSec, durationSec: Math.min(chunkSeconds, durationSec - startSec) });
-        }
-    } else {
-        ranges.push({ startSec: 0, durationSec: 0 });
-    }
-
-    try {
-        for (let i = 0; i < ranges.length; i++) {
-            const range = ranges[i];
-            const chunkPath = path.join(tempDir, `vibevoice-${String(i + 1).padStart(4, '0')}.wav`);
-            const args = [
-                '-y',
-                '-hide_banner',
-                '-nostdin',
-                '-ss', range.startSec.toFixed(3),
-            ];
-            if (range.durationSec > 0) {
-                args.push('-t', range.durationSec.toFixed(3));
-            }
-            args.push(
-                '-i', filePath,
-                '-vn',
-                '-ac', '1',
-                '-ar', '24000',
-                '-c:a', 'pcm_s16le',
-                chunkPath,
-            );
-            await runProcess(ffmpeg, args);
-            chunks.push({
-                audioPath: chunkPath,
-                startSec: range.startSec,
-                durationSec: range.durationSec,
-                bytes: fs.existsSync(chunkPath) ? fs.statSync(chunkPath).size : 0,
-                temporary: true,
-            });
-        }
-    } catch (err) {
-        for (const chunk of chunks) removeFileQuietly(chunk.audioPath);
-        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_cleanupError) {}
-        throw err;
-    }
-
-    return {
-        chunks,
-        cleanup: () => {
-            for (const chunk of chunks) removeFileQuietly(chunk.audioPath);
-            try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_err) {}
-        },
-    };
-}
-
-const REAZON_K2_RUNNER = String.raw`
-import argparse
-import json
-import sys
-import warnings
-
-try:
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stderr.reconfigure(encoding="utf-8")
-except Exception:
-    pass
-
-from reazonspeech.k2.asr import load_model, transcribe, audio_from_path
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--device", default="cpu")
-    parser.add_argument("--precision", default="fp32")
-    parser.add_argument("--language", default="ja")
-    parser.add_argument("audio", nargs="+")
-    args = parser.parse_args()
-
-    model = load_model(device=args.device, precision=args.precision, language=args.language)
-    chunks = []
-    for audio_path in args.audio:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            audio = audio_from_path(audio_path)
-            result = transcribe(model, audio)
-        chunks.append({
-            "path": audio_path,
-            "text": result.text,
-            "subwords": [
-                {"time": float(item.seconds), "token": item.token}
-                for item in getattr(result, "subwords", [])
-            ],
-            "warnings": [str(item.message) for item in caught],
-        })
-
-    print(json.dumps({"chunks": chunks}, ensure_ascii=True))
-
-if __name__ == "__main__":
-    main()
-`;
-
-function writeTempReazonRunner() {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mimi-reazon-runner-'));
-    const scriptPath = path.join(dir, 'run_reazon_k2.py');
-    fs.writeFileSync(scriptPath, REAZON_K2_RUNNER, 'utf-8');
-    return {
-        scriptPath,
-        cleanup: () => {
-            try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_err) {}
-        },
-    };
-}
-
-function runProcessWithEnv(command: string, args: string[], env: Record<string, string>): Promise<any> {
-    return new Promise((resolve, reject) => {
-        const child = spawn(command, args, { windowsHide: true, env });
-        let stdout = '';
-        let stderr = '';
-        child.stdout.on('data', data => { stdout += data.toString(); });
-        child.stderr.on('data', data => { stderr += data.toString(); });
-        child.on('error', reject);
-        child.on('close', code => {
-            if (code === 0) {
-                resolve({ stdout, stderr });
-            } else {
-                reject(new Error(`${path.basename(command)} failed (${code}): ${stderr || stdout}`));
-            }
-        });
-    });
-}
-
-function parseReazonK2RunnerOutput(stdout: any) {
+function parseRunnerJsonOutput(stdout: any, label: string) {
     const text = String(stdout || '').trim();
     const parsed = extractJson(text);
     if (parsed !== null) return parsed;
     try {
         return JSON.parse(text);
     } catch (err: any) {
-        throw new Error(`Reazon K2 のJSON出力を解析できませんでした。Pythonの標準出力にJSON以外のログが混ざったか、文字エンコーディングが壊れています: ${err?.message || String(err)}`);
+        throw new Error(`${label} のJSON出力を解析できませんでした。Pythonの標準出力にJSON以外のログが混ざったか、文字エンコーディングが壊れています: ${err?.message || String(err)}`);
     }
-}
-
-async function runReazonK2(chunks: any[], options: TranscriptionOptions) {
-    const resolved = await resolveReazonK2(options.reazonK2 || {});
-    const runner = writeTempReazonRunner();
-    const env = {
-        ...process.env,
-        HF_HOME: process.env.HF_HOME || resolved.cacheDir,
-        HUGGINGFACE_HUB_CACHE: process.env.HUGGINGFACE_HUB_CACHE || path.join(resolved.cacheDir, 'hub'),
-        PYTHONIOENCODING: 'utf-8',
-        PYTHONUTF8: '1',
-    };
-    try {
-        const args = [
-            runner.scriptPath,
-            '--device', options.reazonK2?.device || 'cpu',
-            '--precision', options.reazonK2?.precision || 'fp32',
-            '--language', options.reazonK2?.language || DEFAULT_REAZON_K2_MODEL,
-            ...chunks.map(chunk => chunk.audioPath),
-        ];
-        const result = await runProcessWithEnv(resolved.pythonPath, args, env as Record<string, string>);
-        if (String(result.stderr || '').trim()) {
-            console.warn(`[Reazon K2] ${String(result.stderr).trim()}`);
-        }
-        const parsed = parseReazonK2RunnerOutput(result.stdout);
-        return Array.isArray(parsed?.chunks) ? parsed.chunks : [];
-    } finally {
-        runner.cleanup();
-    }
-}
-
-function buildReazonRawItems(chunks: any[], results: any[]): TranscriptItem[] {
-    return chunks.map((chunk, index) => {
-        const result = results[index] || {};
-        const text = String(result.text || '').trim();
-        if (Array.isArray(result.warnings)) {
-            result.warnings.filter(Boolean).forEach((message: string) => console.warn(`[Reazon K2] ${message}`));
-        }
-        return {
-            speaker: '話者1',
-            time: formatTimestamp(chunk.startSec || 0, (chunk.startSec || 0) >= 3600),
-            text: text || '【文字起こし結果が空です】',
-        };
-    }).filter(item => item.text && item.text !== '【文字起こし結果が空です】');
 }
 
 // Parakeet の実行部。VAD で発話に切り、話者が替わる所でさらに切ってから、区間ごとに認識する。
@@ -1538,7 +1191,7 @@ async function runParakeet(audioPath: string, options: TranscriptionOptions) {
         if (options.parakeet?.diarization === false) args.push('--no-diarization');
         args.push(audioPath);
         const result = await runPythonWithProgress(resolved.pythonPath, args, env as Record<string, string>, 'Parakeet');
-        const parsed = parseReazonK2RunnerOutput(result.stdout);
+        const parsed = parseRunnerJsonOutput(result.stdout, 'Parakeet');
         if (!parsed || !Array.isArray(parsed.items)) {
             throw new Error('Parakeet の出力に items がありません。');
         }
@@ -1571,135 +1224,6 @@ function buildParakeetRawItems(result: any): TranscriptItem[] {
             };
         })
         .filter(Boolean) as TranscriptItem[];
-}
-
-function normalizeVibeVoiceServerTranscript(value: any) {
-    return String(value || '')
-        .replace(/^\s+|\s+$/g, '')
-        .replace(/^<\|im_start\|>\s*assistant\s*/i, '')
-        .replace(/<\|im_end\|>\s*$/i, '')
-        .trim();
-}
-
-function createMarkerReader(child: any) {
-    let buffer = '';
-    let pending: any = null;
-    let closed = false;
-
-    const flush = () => {
-        if (!pending) return;
-        const index = buffer.indexOf(pending.marker);
-        if (index < 0) return;
-        const value = buffer.slice(0, index);
-        buffer = buffer.slice(index + pending.marker.length);
-        const resolve = pending.resolve;
-        pending = null;
-        resolve(value);
-    };
-    const fail = (err: Error) => {
-        if (!pending) return;
-        const reject = pending.reject;
-        pending = null;
-        reject(err);
-    };
-
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (data: string) => {
-        buffer = (buffer + data).replace(/\r\n/g, '\n');
-        flush();
-    });
-    child.on('error', (err: Error) => {
-        closed = true;
-        fail(err);
-    });
-    child.on('close', (code: number | null) => {
-        closed = true;
-        fail(new Error(`VibeASR.cpp が応答前に終了しました (code=${code ?? 'unknown'})`));
-    });
-
-    return (marker: string) => new Promise<string>((resolve, reject) => {
-        if (closed) {
-            reject(new Error('VibeASR.cpp はすでに終了しています。'));
-            return;
-        }
-        if (pending) {
-            reject(new Error('VibeASR.cpp の応答待ちが重複しました。'));
-            return;
-        }
-        pending = { marker, resolve, reject };
-        flush();
-    });
-}
-
-async function runVibeVoiceAsr(chunks: any[], options: TranscriptionOptions) {
-    const resolved = await resolveVibeVoiceAsr(options.vibeVoiceAsr || {});
-    const context = String(options.contextText || '').replace(/\s+/g, ' ').trim().slice(0, 2000);
-    const args = [
-        '--vae-model', resolved.vaeModelPath,
-        '--lm-model', resolved.lmModelPath,
-        '-t', String(resolved.threads || VIBEVOICE_DEFAULT_THREADS),
-        '-c', '16384',
-        '--max-tokens', '5000',
-        '--prompt-format', 'text',
-        '--no-token-stream',
-    ];
-    if (context) args.push('--context', context);
-
-    const child = spawn(resolved.binaryPath, args, {
-        cwd: path.dirname(resolved.binaryPath),
-        windowsHide: true,
-        shell: false,
-    });
-    const waitForMarker = createMarkerReader(child);
-    let stderr = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (data: string) => {
-        stderr = (stderr + data).slice(-8000);
-    });
-
-    const closePromise = new Promise<number | null>(resolve => child.once('close', resolve));
-    try {
-        await waitForMarker('---READY---\n');
-        const results: any[] = [];
-        for (const chunk of chunks) {
-            const audioPath = String(chunk.audioPath || '');
-            if (!audioPath || /[\r\n]/.test(audioPath)) {
-                throw new Error(`VibeASR.cpp に渡せない音声パスです: ${audioPath}`);
-            }
-            child.stdin.write(`${audioPath}\n`);
-            const response = normalizeVibeVoiceServerTranscript(await waitForMarker('---END---\n'));
-            if (!response || /^\[ERROR\]/i.test(response)) {
-                throw new Error(`VibeVoice ASR (CPU) の音声認識に失敗しました: ${response || '出力が空です'}`);
-            }
-            results.push({ path: audioPath, text: response });
-        }
-        child.stdin.end('EXIT\n');
-        const exitCode = await closePromise;
-        if (exitCode !== 0) {
-            throw new Error(`VibeASR.cpp がコード ${exitCode} で終了しました: ${stderr.trim()}`);
-        }
-        return results;
-    } catch (err: any) {
-        if (!child.killed) child.kill();
-        const details = stderr.trim();
-        if (details && !String(err?.message || '').includes(details)) {
-            throw new Error(`${err?.message || String(err)}\n${details}`);
-        }
-        throw err;
-    }
-}
-
-function buildVibeVoiceRawItems(chunks: any[], results: any[]): TranscriptItem[] {
-    return chunks.map((chunk, index) => {
-        const result = results[index] || {};
-        const text = normalizeVibeVoiceServerTranscript(result.text);
-        const startSec = Number(chunk.startSec || 0);
-        return {
-            speaker: '話者不明',
-            time: formatTimestamp(startSec, startSec >= 3600),
-            text,
-        };
-    }).filter(item => item.text);
 }
 
 function offsetTranscriptItems(items: TranscriptItem[] = [], offsetSec = 0) {
@@ -1757,20 +1281,6 @@ function summarizeAudioChunking(preprocess: Record<string, any>) {
         };
     }
 
-    const reazonChunks = preprocess?.reazonK2Chunks;
-    if (Array.isArray(reazonChunks) && reazonChunks.length > 0) {
-        return {
-            applied: true,
-            engine: 'reazon-k2',
-            count: reazonChunks.length,
-            chunks: reazonChunks.map((chunk: any) => ({
-                startSec: Number(chunk.startSec.toFixed(3)),
-                durationSec: Number(chunk.durationSec.toFixed(3)),
-                bytes: chunk.bytes,
-            })),
-        };
-    }
-
     const parakeetSegments = preprocess?.parakeetSegments;
     if (Number.isFinite(parakeetSegments)) {
         return {
@@ -1778,20 +1288,6 @@ function summarizeAudioChunking(preprocess: Record<string, any>) {
             engine: 'parakeet',
             method: 'silero-vad',
             count: parakeetSegments,
-        };
-    }
-
-    const vibeVoiceChunks = preprocess?.vibeVoiceChunks;
-    if (Array.isArray(vibeVoiceChunks) && vibeVoiceChunks.length > 0) {
-        return {
-            applied: true,
-            engine: 'vibevoice-asr',
-            count: vibeVoiceChunks.length,
-            chunks: vibeVoiceChunks.map((chunk: any) => ({
-                startSec: Number(chunk.startSec.toFixed(3)),
-                durationSec: Number(chunk.durationSec.toFixed(3)),
-                bytes: chunk.bytes,
-            })),
         };
     }
 
@@ -2877,8 +2373,7 @@ function buildTranscriptPostprocessPrompt(
 function localAsrLogLabel(provider: string) {
     if (provider === 'gemini') return 'Gemini Transcribe';
     if (provider === 'openai') return 'OpenAI Transcription';
-    if (provider === 'parakeet') return 'Parakeet';
-    return provider === 'vibevoice-asr' ? 'VibeVoice ASR' : 'Reazon K2';
+    return 'Parakeet';
 }
 
 function extractPostprocessSpeakerMap(raw: any) {
@@ -3356,24 +2851,12 @@ function buildTranscriptionSettingsComment(sourcePath: string, options: Transcri
             postprocessAi: options.postprocessAi,
             postprocessProvider: postprocessProvider || undefined,
             postprocessModel: postprocessModel || undefined,
-            reazonK2: options.provider === 'reazon-k2' ? {
-                language: options.reazonK2?.language,
-                device: options.reazonK2?.device,
-                precision: options.reazonK2?.precision,
-                chunkSeconds: options.reazonK2?.chunkSeconds,
-            } : undefined,
             parakeet: options.provider === 'parakeet' ? {
                 device: options.parakeet?.device,
                 diarization: options.parakeet?.diarization ? options.parakeet?.diarizationModel : 'off',
                 vadThreshold: options.parakeet?.vadThreshold,
                 maxSegmentSec: options.parakeet?.maxSegmentSec,
                 loudnorm: options.parakeet?.loudnorm ? 'dynaudnorm' : 'off',
-            } : undefined,
-            vibeVoiceAsr: options.provider === 'vibevoice-asr' ? {
-                modelId: options.vibeVoiceAsr?.modelId,
-                runtime: 'VibeASR.cpp (CPU)',
-                threads: options.vibeVoiceAsr?.threads,
-                chunkSeconds: options.vibeVoiceAsr?.chunkSeconds,
             } : undefined,
             silenceTrim: summarizeSilenceTrim(preprocess),
             audioInputConversion: preprocess.geminiInputConversion || undefined,
@@ -4034,27 +3517,6 @@ async function transcribeWithGemini(filePath: string, options: TranscriptionOpti
     };
 }
 
-async function transcribeWithReazonK2(filePath: string, options: TranscriptionOptions, preprocess: Record<string, any>) {
-    const chunkSet = await createReazonAudioChunks(filePath, options);
-    preprocess.reazonK2Chunks = chunkSet.chunks.map((chunk: any) => ({
-        startSec: chunk.startSec,
-        durationSec: chunk.durationSec,
-        bytes: chunk.bytes,
-    }));
-
-    try {
-        console.log(`[Reazon K2] ${chunkSet.chunks.length} チャンクをローカル音声認識します (language=${options.reazonK2?.language || DEFAULT_REAZON_K2_MODEL}, device=${options.reazonK2?.device || 'cpu'}, precision=${options.reazonK2?.precision || 'fp32'})`);
-        const results = await runReazonK2(chunkSet.chunks, options);
-        const rawItems = buildReazonRawItems(chunkSet.chunks, results);
-        if (rawItems.length === 0) {
-            return { items: [], overview: {} };
-        }
-        return await postprocessTranscriptWithAi(filePath, rawItems, options);
-    } finally {
-        chunkSet.cleanup?.();
-    }
-}
-
 async function transcribeWithParakeet(filePath: string, options: TranscriptionOptions, preprocess: Record<string, any>) {
     const prepared = await createParakeetAudio(filePath, options);
     try {
@@ -4069,27 +3531,6 @@ async function transcribeWithParakeet(filePath: string, options: TranscriptionOp
         return await postprocessTranscriptWithAi(filePath, rawItems, options);
     } finally {
         prepared.cleanup();
-    }
-}
-
-async function transcribeWithVibeVoiceAsr(filePath: string, options: TranscriptionOptions, preprocess: Record<string, any>) {
-    const chunkSet = await createVibeVoiceAudioChunks(filePath, options);
-    preprocess.vibeVoiceChunks = chunkSet.chunks.map((chunk: any) => ({
-        startSec: chunk.startSec,
-        durationSec: chunk.durationSec,
-        bytes: chunk.bytes,
-    }));
-
-    try {
-        console.log(`[VibeVoice ASR] ${chunkSet.chunks.length} チャンクをCPUでローカル音声認識します (model=${options.vibeVoiceAsr?.modelId || DEFAULT_VIBEVOICE_MODEL}, threads=${options.vibeVoiceAsr?.threads || VIBEVOICE_DEFAULT_THREADS})`);
-        const results = await runVibeVoiceAsr(chunkSet.chunks, options);
-        const rawItems = buildVibeVoiceRawItems(chunkSet.chunks, results);
-        if (rawItems.length === 0) {
-            return { items: [], overview: {} };
-        }
-        return await postprocessTranscriptWithAi(filePath, rawItems, options);
-    } finally {
-        chunkSet.cleanup?.();
     }
 }
 
@@ -4109,12 +3550,6 @@ function namespaceGeminiChunkSpeakers(items: TranscriptItem[] = [], chunkNumber:
 
 async function transcribePreparedAudio(preprocess: Record<string, any>, options: TranscriptionOptions) {
     const sourceAudioPath = preprocess.audioPath;
-    if (options.provider === 'reazon-k2') {
-        return transcribeWithReazonK2(sourceAudioPath, options, preprocess);
-    }
-    if (options.provider === 'vibevoice-asr') {
-        return transcribeWithVibeVoiceAsr(sourceAudioPath, options, preprocess);
-    }
     if (options.provider === 'parakeet') {
         return transcribeWithParakeet(sourceAudioPath, options, preprocess);
     }
@@ -4214,14 +3649,12 @@ function printUsage() {
     console.log(' 音声ファイルを Markdown に変換します。');
     console.log('');
     console.log(' 使い方:');
-    console.log('   node transcribe_audio.js --target=general|houhi --provider=openai|gemini|reazon-k2|parakeet|vibevoice-asr --mode=sync|batch --batch_size=N --model=MODEL <音声ファイル...>');
+    console.log('   node transcribe_audio.js --target=general|houhi --provider=openai|gemini|parakeet --mode=sync|batch --batch_size=N --model=MODEL <音声ファイル...>');
     console.log('');
     console.log(' オプション: --auto_rename / --no_auto_rename / --skip_formatted_rename / --context-text <text> / --context-file <path>');
     console.log('           --trim_silence / --no_trim_silence / --silence_threshold_db=N / --min_silence_sec=N / --silence_padding_sec=N');
     console.log('           全体補正: --postprocess-ai=auto|gemini|openai|off / --postprocess-model=MODEL (書き起こし後、指定Chatモデルで全文を補正)');
-    console.log('           Reazon K2: --reazon-language=ja|ja-en|ja-en-mls-5k / --reazon-device=cpu|cuda|coreml / --reazon-precision=fp32|int8|int8-fp32 / --reazon-chunk-sec=N');
     console.log('           Parakeet (GPU): --model=nvidia/parakeet-tdt_ctc-0.6b-ja / --parakeet-device=cuda|cpu / --diarize=on|off / --vad-threshold=0.3 / --loudnorm=on|off (NeMo + Silero VAD + Nemotron話者分離)');
-    console.log('           VibeVoice ASR (CPU): --vibevoice-threads=N / --vibevoice-chunk-sec=N (BitNet + VibeASR.cpp、GPU不要)');
     console.log(' 既存Markdownが現在設定と互換ならスキップし、旧形式・設定不一致なら旧結果を保存して再認識します。');
     console.log(' 対応拡張子: ' + Array.from(SUPPORTED_AUDIO_EXTENSIONS).join(', '));
     console.log('-------------------------------------------------------');
@@ -4352,18 +3785,12 @@ async function processAudioFiles(files: string[], options: TranscriptionOptions,
     }
 
     let ok = true;
-    const effectiveBatchSize = (options.provider === 'gemini' || options.provider === 'reazon-k2' || options.provider === 'parakeet' || options.provider === 'vibevoice-asr') ? 1 : options.batchSize;
+    const effectiveBatchSize = (options.provider === 'gemini' || options.provider === 'parakeet') ? 1 : options.batchSize;
     if (options.provider === 'gemini' && options.batchSize > effectiveBatchSize) {
         console.log(`[情報] Gemini音声認識は大容量アップロード安定化のため、実処理は1件ずつ行います`);
     }
-    if (options.provider === 'reazon-k2' && options.batchSize > effectiveBatchSize) {
-        console.log(`[情報] Reazon K2音声認識はモデルメモリ節約のため、実処理は1件ずつ行います`);
-    }
     if (options.provider === 'parakeet' && options.batchSize > effectiveBatchSize) {
         console.log(`[情報] Parakeet音声認識はGPUメモリ節約のため、実処理は1件ずつ行います`);
-    }
-    if (options.provider === 'vibevoice-asr' && options.batchSize > effectiveBatchSize) {
-        console.log(`[情報] VibeVoice ASRはモデルメモリ節約のため、実処理は1件ずつ行います`);
     }
     for (let i = 0; i < files.length; i += effectiveBatchSize) {
         const chunk = files.slice(i, i + effectiveBatchSize);
@@ -4392,14 +3819,8 @@ async function main() {
     const model = options.model || defaultModelForProvider(options.provider);
     console.log(`[情報] 音声認識プロバイダー: ${options.provider}`);
     console.log(`[情報] モデル: ${model}`);
-    if (options.provider === 'reazon-k2') {
-        console.log(`[情報] Reazon K2: language=${options.reazonK2.language} / device=${options.reazonK2.device} / precision=${options.reazonK2.precision} / chunk=${options.reazonK2.chunkSeconds}s / AI後処理=${options.postprocessAi}`);
-    }
     if (options.provider === 'parakeet') {
         console.log(`[情報] Parakeet: model=${model} / device=${options.parakeet.device} / 話者分離=${options.parakeet.diarization ? 'on' : 'off'} / VAD=${options.parakeet.vadThreshold} / AI後処理=${options.postprocessAi}`);
-    }
-    if (options.provider === 'vibevoice-asr') {
-        console.log(`[情報] VibeVoice ASR (CPU): model=${options.vibeVoiceAsr.modelId} / threads=${options.vibeVoiceAsr.threads} / chunk=${options.vibeVoiceAsr.chunkSeconds}s / AI後処理=${options.postprocessAi}`);
     }
     console.log(`[情報] 出力形式: ${options.target === 'houhi' ? '法匪' : '一般'}`);
     console.log(`[情報] モード: ${options.mode === 'batch' ? `バッチ (サイズ ${options.batchSize})` : '同期'}`);
@@ -4457,9 +3878,6 @@ module.exports = {
     buildTranscriptContextPrompt,
     shouldChunkTranscriptPostprocess,
     createTranscriptPostprocessBatches,
-    normalizeVibeVoiceServerTranscript,
-    createMarkerReader,
-    buildVibeVoiceRawItems,
     buildParakeetRawItems,
     getOriginalFilenameDate,
     createGeminiAudioChunks,

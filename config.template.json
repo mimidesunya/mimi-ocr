@@ -17,32 +17,14 @@
   },
   "tools": {
     "rootDir": "",
-    "reazonK2": {
-      "pythonPath": "",
-      "device": "cpu",
-      "precision": "fp32",
-      "chunkSeconds": 25,
-      "autoInstall": true
-    },
     "parakeet": {
       "pythonPath": "",
       "device": "cuda",
       "diarization": true,
       "autoInstall": true
-    },
-    "vibeVoiceAsr": {
-      "binaryPath": "",
-      "vaeModelPath": "",
-      "lmModelPath": "",
-      "threads": 4,
-      "chunkSeconds": 1200,
-      "autoInstall": true
     }
   },
   "transcription": {
-    "postprocessAi": "auto",
-    "reazonLanguage": "ja",
-    "vibeVoiceThreads": 4,
-    "vibeVoiceChunkSec": 1200
+    "postprocessAi": "auto"
   }
 }

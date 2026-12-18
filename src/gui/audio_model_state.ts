@@ -1,5 +1,5 @@
 type AudioModelSelection = {
-    provider: 'gemini' | 'openai' | 'reazon-k2' | 'parakeet' | 'vibevoice-asr';
+    provider: 'gemini' | 'openai' | 'parakeet';
     model: string;
     postprocessAi?: string;
     postprocessModel?: string;
@@ -15,10 +15,9 @@ const LEGACY_AUDIO_MODEL_SELECTIONS: Record<string, string> = {
     'openai:gpt-4o-transcribe-diarize': 'openai:auto',
 };
 
-function normalizeReazonLanguage(value: any) {
-    const text = String(value || '').trim().toLowerCase();
-    return text === 'ja-en' || text === 'ja-en-mls-5k' ? text : 'ja';
-}
+// 外したローカルの音声認識（ReazonSpeech K2・VibeVoice-ASR）を選んでいた設定は、Parakeet に替える。
+// 既定の Gemini に戻すと、手元で済ませるつもりの音声を外へ送ってしまうので、ローカルのまま・後処理 off にする。
+const REMOVED_LOCAL_AUDIO_PROVIDERS = new Set(['reazon-k2', 'vibevoice-asr']);
 
 function normalizePostprocessAi(value: any, fallback: string) {
     const text = String(value || '').trim().toLowerCase();
@@ -79,14 +78,11 @@ function normalizeAudioModelSelection(value: any) {
     if (provider === 'gemini' || provider === 'openai') {
         return `${provider}:${String(model || 'auto').trim() || 'auto'}`;
     }
-    if (provider === 'reazon-k2') {
-        return `reazon-k2:${normalizeReazonLanguage(model)}:${normalizePostprocessAi(postprocessAi, 'auto')}`;
-    }
     if (provider === 'parakeet') {
         return `parakeet:auto:${normalizePostprocessAi(postprocessAi, 'off')}`;
     }
-    if (provider === 'vibevoice-asr') {
-        return `vibevoice-asr:auto:${normalizePostprocessAi(postprocessAi, 'off')}`;
+    if (REMOVED_LOCAL_AUDIO_PROVIDERS.has(provider)) {
+        return 'parakeet:auto:off';
     }
     return DEFAULT_AUDIO_MODEL_SELECTION;
 }
@@ -106,23 +102,9 @@ function migrateAudioGuiState(value: any) {
 
 function parseAudioModelSelection(value: any): AudioModelSelection {
     const [provider, model, postprocessAi] = normalizeAudioModelSelection(value).split(':');
-    if (provider === 'reazon-k2') {
-        return {
-            provider: 'reazon-k2',
-            model: normalizeReazonLanguage(model),
-            postprocessAi: normalizePostprocessAi(postprocessAi, 'auto'),
-        };
-    }
     if (provider === 'parakeet') {
         return {
             provider: 'parakeet',
-            model: 'auto',
-            postprocessAi: normalizePostprocessAi(postprocessAi, 'off'),
-        };
-    }
-    if (provider === 'vibevoice-asr') {
-        return {
-            provider: 'vibevoice-asr',
             model: 'auto',
             postprocessAi: normalizePostprocessAi(postprocessAi, 'off'),
         };
@@ -139,7 +121,7 @@ function resolveAudioExecutionOptions(
 ): AudioExecutionOptions {
     const provider = String(audioOptions?.provider || 'gemini').trim().toLowerCase();
     const postprocessAi = String(audioOptions?.postprocessAi || '').trim();
-    const supportsPostprocessSelection = provider === 'reazon-k2' || provider === 'parakeet' || provider === 'vibevoice-asr';
+    const supportsPostprocessSelection = provider === 'parakeet';
     const serializedSelection = [
         provider,
         String(audioOptions?.model || 'auto'),
@@ -148,7 +130,7 @@ function resolveAudioExecutionOptions(
     const selection = parseAudioModelSelection(serializedSelection);
     const resolvedPostprocessAi = normalizePostprocessAi(
         postprocessAi || selection.postprocessAi,
-        selection.provider === 'vibevoice-asr' || selection.provider === 'parakeet' ? 'off' : 'auto',
+        selection.provider === 'parakeet' ? 'off' : 'auto',
     );
     const requestedPostprocessModel = String(audioOptions?.postprocessModel || '').trim();
     const resolvedPostprocessModel = (resolvedPostprocessAi === 'gemini' || resolvedPostprocessAi === 'openai')

@@ -2,7 +2,6 @@ const AdmZip = require('adm-zip');
 const crypto = require('crypto');
 const fs = require('fs');
 const https = require('https');
-const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { getProjectRoot, loadConfig } = require('./gemini_client');
@@ -60,12 +59,6 @@ const UV_RELEASE_ASSETS = {
     'darwin-arm64': { asset: 'uv-aarch64-apple-darwin.tar.gz', sha256: '6b71028a6b904f2ae3340ef52e595512de807d06c0a20eaef2f692581b246558' },
     'darwin-x64': { asset: 'uv-x86_64-apple-darwin.tar.gz', sha256: 'a04c2ffeac28b2003a2c13caf538ab425fcd7def3e4a41571f4a8fb370a66af3' },
 };
-const REAZON_K2_PACKAGE_SPEC = 'git+https://github.com/reazon-research/ReazonSpeech.git#subdirectory=pkg/k2-asr';
-const VIBEASR_CPP_REPOSITORY = 'https://github.com/microsoft/VibeASR.cpp.git';
-const VIBEASR_CPP_REVISION = '5cbce71c65911a7e10639ac13b6ab6929e4c8f9e';
-const VIBEASR_DEFAULT_MODEL_ID = 'microsoft/VibeVoice-ASR-BitNet';
-const VIBEASR_VAE_FILENAME = 'vibeasr-vae-encoder-i8_s.gguf';
-const VIBEASR_LM_FILENAME = 'vibeasr-lm-i2_s-embed-q6_k.gguf';
 
 function getToolsRoot() {
     const envDir = String(process.env.MIMI_TOOLS_DIR || '').trim();
@@ -830,73 +823,6 @@ function resolveNdlocrLite(settings: any = {}) {
     return pending;
 }
 
-function canImportReazonK2(pythonPath) {
-    const result = spawnSync(pythonPath, ['-c', 'import reazonspeech.k2.asr; import sherpa_onnx'], {
-        cwd: getToolsRoot(),
-        stdio: 'ignore',
-        windowsHide: true,
-        shell: false,
-    });
-    return !result.error && result.status === 0;
-}
-
-function ensureReazonK2Venv(settings: any = {}) {
-    const configuredPython = String(settings.pythonPath || '').trim();
-    if (configuredPython) {
-        if (!probePythonCommand(configuredPython)) {
-            throw new Error(`設定されたReazon K2用Pythonを起動できません: ${configuredPython}`);
-        }
-        if (!canImportReazonK2(configuredPython)) {
-            throw new Error('設定されたPythonには reazonspeech.k2.asr または sherpa_onnx が入っていません。pip install sherpa-onnx sherpa-onnx-bin と reazonspeech-k2-asr を入れるか、tools.reazonK2.pythonPath を空にして自動準備を使ってください。');
-        }
-        return configuredPython;
-    }
-
-    const venvDir = path.join(getToolsRoot(), 'reazon-k2-venv');
-    const venvPython = getVenvPythonPath(venvDir);
-    const autoInstall = settings.autoInstall !== false;
-
-    if (isExecutableFile(venvPython) && !probePythonCommand(venvPython)) {
-        console.warn('[tools] ReazonSpeech K2用のPython環境を起動できないため作り直します。');
-        fs.rmSync(venvDir, { recursive: true, force: true });
-    }
-
-    if (!isExecutableFile(venvPython)) {
-        console.log('[tools] ReazonSpeech K2用のPython環境を作ります。');
-        const python = resolveBasePythonCommand(String(settings.basePythonPath || ''));
-        runChecked(python.command, [...python.argsPrefix, '-m', 'venv', venvDir], getToolsRoot());
-    }
-
-    if (!canImportReazonK2(venvPython)) {
-        if (!autoInstall) {
-            throw new Error('ReazonSpeech K2 のPythonパッケージが未準備です。tools.reazonK2.autoInstall を true にするか、tools.reazonK2.pythonPath に準備済みPythonを指定してください。');
-        }
-        const packageSpec = String(settings.packageSpec || REAZON_K2_PACKAGE_SPEC).trim();
-        console.log('[tools] ReazonSpeech K2 / sherpa-onnx をPython環境へインストールします。初回だけ時間がかかります。');
-        runChecked(venvPython, ['-m', 'pip', 'install', '--upgrade', 'pip'], getToolsRoot());
-        runChecked(venvPython, ['-m', 'pip', 'install', 'sherpa-onnx', 'sherpa-onnx-bin'], getToolsRoot());
-        runChecked(venvPython, ['-m', 'pip', 'install', packageSpec], getToolsRoot());
-    }
-
-    if (!canImportReazonK2(venvPython)) {
-        throw new Error('ReazonSpeech K2 のPythonパッケージを読み込めませんでした。インストールログを確認してください。');
-    }
-    return venvPython;
-}
-
-async function resolveReazonK2(settings: any = {}) {
-    ensureDir(getToolsRoot());
-    const pythonPath = ensureReazonK2Venv(settings);
-    const cacheDir = String(settings.cacheDir || '').trim()
-        ? path.resolve(String(settings.cacheDir).trim())
-        : path.join(getToolsRoot(), 'huggingface');
-    ensureDir(cacheDir);
-    return {
-        pythonPath,
-        cacheDir,
-    };
-}
-
 // Parakeet（NVIDIA NeMo の日本語音声認識）＋ Silero VAD ＋ Nemotron 話者分離。
 // RTX 50 系（Blackwell, sm_120）は CUDA 12.8 以上の PyTorch が要るので、Windows / Linux は cu130 の索引から入れる。
 const PARAKEET_MIN_PYTHON = [3, 11];
@@ -1010,161 +936,11 @@ async function resolveParakeet(settings: any = {}) {
     return { pythonPath, cacheDir };
 }
 
-function positiveInt(value, fallback, min = 1, max = 256) {
-    const parsed = Number.parseInt(String(value ?? ''), 10);
-    if (!Number.isFinite(parsed) || parsed < min) return fallback;
-    return Math.min(parsed, max);
-}
-
-function findVibeAsrBinary(sourceDir) {
-    const filename = process.platform === 'win32' ? 'asr_stream_server.exe' : 'asr_stream_server';
-    const candidates = [
-        path.join(sourceDir, 'build', 'bin', filename),
-        path.join(sourceDir, 'build', 'bin', 'Release', filename),
-        path.join(sourceDir, 'build', 'Release', filename),
-    ];
-    return candidates.find(isExecutableFile) || candidates[0];
-}
-
-function requireTool(commandName, message) {
-    const resolved = findOnPath(process.platform === 'win32' ? `${commandName}.exe` : commandName)
-        || findOnPath(commandName);
-    if (!resolved) throw new Error(message);
-    return resolved;
-}
-
-function ensureVibeAsrSource(sourceDir) {
-    const cmakeFile = path.join(sourceDir, 'CMakeLists.txt');
-    if (fs.existsSync(cmakeFile)) return;
-    if (fs.existsSync(sourceDir)) {
-        throw new Error(`VibeASR.cpp の保存先が不完全です。削除して再実行するか tools.vibeVoiceAsr.sourceDir を変更してください: ${sourceDir}`);
-    }
-
-    const git = requireTool('git', 'VibeASR.cpp の自動準備には Git が必要です。Gitをインストールするか、tools.vibeVoiceAsr.binaryPath にビルド済み asr_stream_server を指定してください。');
-    console.log('[tools] Microsoft VibeASR.cpp を取得します。');
-    ensureDir(path.dirname(sourceDir));
-    const stagingDir = `${sourceDir}.staging-${process.pid}`;
-    try {
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-        runChecked(git, ['clone', '--recurse-submodules', VIBEASR_CPP_REPOSITORY, stagingDir], path.dirname(sourceDir));
-        runChecked(git, ['checkout', '--detach', VIBEASR_CPP_REVISION], stagingDir);
-        runChecked(git, ['submodule', 'update', '--init', '--recursive'], stagingDir);
-        if (!fs.existsSync(sourceDir)) fs.renameSync(stagingDir, sourceDir);
-    } finally {
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-    }
-}
-
-function buildVibeAsr(sourceDir, settings) {
-    const cmake = requireTool('cmake', 'VibeASR.cpp のビルドには CMake 3.14 以上が必要です。CMakeをインストールするか、tools.vibeVoiceAsr.binaryPath にビルド済み asr_stream_server を指定してください。');
-    const buildDir = path.join(sourceDir, 'build');
-    const configureArgs = [
-        '-S', sourceDir,
-        '-B', buildDir,
-        '-DCMAKE_BUILD_TYPE=Release',
-        '-DGGML_CCACHE=OFF',
-    ];
-
-    if (process.platform === 'win32') {
-        const cCompiler = String(settings.cCompiler || '').trim() || requireTool('gcc', 'Windows版 VibeASR.cpp のビルドには MinGW-w64 GCC が必要です。');
-        const cxxCompiler = String(settings.cxxCompiler || '').trim() || requireTool('g++', 'Windows版 VibeASR.cpp のビルドには MinGW-w64 G++ が必要です。');
-        const makeProgram = String(settings.makePath || '').trim() || requireTool('mingw32-make', 'Windows版 VibeASR.cpp のビルドには mingw32-make が必要です。');
-        configureArgs.push(
-            '-G', 'MinGW Makefiles',
-            `-DCMAKE_C_COMPILER=${cCompiler}`,
-            `-DCMAKE_CXX_COMPILER=${cxxCompiler}`,
-            `-DCMAKE_MAKE_PROGRAM=${makeProgram}`,
-        );
-    }
-
-    console.log('[tools] VibeASR.cpp のCPU推論ランタイムをビルドします。');
-    runChecked(cmake, configureArgs, sourceDir);
-    const buildThreads = positiveInt(settings.buildThreads, Math.max(1, Math.min(os.cpus().length, 8)), 1, 64);
-    runChecked(cmake, ['--build', buildDir, '--target', 'asr_stream_server', '--config', 'Release', '-j', String(buildThreads)], sourceDir);
-}
-
-async function downloadFileAtomic(url, destPath, label) {
-    if (isExecutableFile(destPath)) return;
-    ensureDir(path.dirname(destPath));
-    const partialPath = `${destPath}.part-${process.pid}`;
-    console.log(`[tools] ${label} を取得します（初回のみ、完了まで時間がかかります）。`);
-    try {
-        await downloadFile(url, partialPath);
-        const size = fs.statSync(partialPath).size;
-        if (size < 1024 * 1024) {
-            throw new Error(`${label} のダウンロードサイズが不正です: ${size} bytes`);
-        }
-        if (isExecutableFile(destPath)) {
-            fs.rmSync(partialPath, { force: true });
-        } else {
-            fs.renameSync(partialPath, destPath);
-        }
-    } finally {
-        try { fs.rmSync(partialPath, { force: true }); } catch (_err) {}
-    }
-}
-
-async function resolveVibeVoiceAsr(settings: any = {}) {
-    const toolsRoot = getToolsRoot();
-    ensureDir(toolsRoot);
-    const sourceDir = String(settings.sourceDir || '').trim()
-        ? path.resolve(String(settings.sourceDir).trim())
-        : path.join(toolsRoot, 'vibeasr-cpp');
-    const modelDir = String(settings.modelDir || '').trim()
-        ? path.resolve(String(settings.modelDir).trim())
-        : path.join(toolsRoot, 'vibeasr-models', 'vibeasr');
-    const configuredBinary = String(settings.binaryPath || '').trim();
-    const binaryPath = configuredBinary ? path.resolve(configuredBinary) : findVibeAsrBinary(sourceDir);
-    const vaeModelPath = String(settings.vaeModelPath || '').trim()
-        ? path.resolve(String(settings.vaeModelPath).trim())
-        : path.join(modelDir, VIBEASR_VAE_FILENAME);
-    const lmModelPath = String(settings.lmModelPath || '').trim()
-        ? path.resolve(String(settings.lmModelPath).trim())
-        : path.join(modelDir, VIBEASR_LM_FILENAME);
-    const missing = [
-        !isExecutableFile(binaryPath) ? `CPUランタイム: ${binaryPath}` : '',
-        !isExecutableFile(vaeModelPath) ? `VAEモデル: ${vaeModelPath}` : '',
-        !isExecutableFile(lmModelPath) ? `LMモデル: ${lmModelPath}` : '',
-    ].filter(Boolean);
-
-    if (missing.length > 0 && settings.autoInstall === false) {
-        throw new Error(`VibeVoice ASR (CPU) が未準備です。${missing.join(' / ')}。tools.vibeVoiceAsr.autoInstall を true にするか各パスを設定してください。`);
-    }
-
-    if (!isExecutableFile(binaryPath)) {
-        if (configuredBinary) throw new Error(`設定された VibeASR.cpp ランタイムが見つかりません: ${binaryPath}`);
-        ensureVibeAsrSource(sourceDir);
-        buildVibeAsr(sourceDir, settings);
-        if (!isExecutableFile(binaryPath)) {
-            throw new Error(`VibeASR.cpp のビルド後に asr_stream_server が見つかりません: ${binaryPath}`);
-        }
-    }
-
-    const modelId = String(settings.modelId || VIBEASR_DEFAULT_MODEL_ID).trim();
-    if (!isExecutableFile(vaeModelPath)) {
-        if (String(settings.vaeModelPath || '').trim()) throw new Error(`設定されたVAEモデルが見つかりません: ${vaeModelPath}`);
-        await downloadFileAtomic(`https://huggingface.co/${modelId}/resolve/main/${VIBEASR_VAE_FILENAME}?download=true`, vaeModelPath, 'VibeVoice ASR BitNet VAEモデル（約0.7GB）');
-    }
-    if (!isExecutableFile(lmModelPath)) {
-        if (String(settings.lmModelPath || '').trim()) throw new Error(`設定されたLMモデルが見つかりません: ${lmModelPath}`);
-        await downloadFileAtomic(`https://huggingface.co/${modelId}/resolve/main/${VIBEASR_LM_FILENAME}?download=true`, lmModelPath, 'VibeVoice ASR BitNet LMモデル（約1.0GB）');
-    }
-
-    return {
-        binaryPath,
-        vaeModelPath,
-        lmModelPath,
-        threads: positiveInt(settings.threads, 4, 1, 256),
-    };
-}
-
 module.exports = {
     getToolsRoot,
     resolveFfmpegTools,
     resolveNdlocrLite,
-    resolveReazonK2,
     resolveParakeet,
-    resolveVibeVoiceAsr,
     // 試験用
     _internal: {
         parakeetTorchIndexUrl,

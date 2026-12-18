@@ -538,9 +538,6 @@ ipcMain.handle('execute-script', async (event, {
         if (resolvedAudioOptions.postprocessModel) {
             scriptArgs.push(`--postprocess-model=${resolvedAudioOptions.postprocessModel}`);
         }
-        if (provider === 'reazon-k2') {
-            scriptArgs.push(`--reazon-language=${resolvedAudioOptions.model || 'ja'}`);
-        }
         scriptArgs.push(`--mode=${processMode === 'batch' ? 'batch' : 'sync'}`);
         const bs = parseInt(batchSize, 10);
         if (!isNaN(bs) && bs > 0) {
@@ -658,20 +655,14 @@ ipcMain.handle('execute-script', async (event, {
     } else if (isAudio) {
         const target = ocrTarget === 'houhi' ? '法匪' : '一般';
         const providerId = resolvedAudioOptions.provider;
-        const provider = providerId === 'reazon-k2'
-            ? 'Reazon K2'
-            : providerId === 'parakeet'
-                ? 'Parakeet'
-                : providerId === 'vibevoice-asr'
-                    ? 'VibeVoice ASR (CPU)'
-                    : providerId === 'gemini'
-                        ? 'Gemini'
-                        : 'OpenAI';
-        const effectiveAudioModel = providerId === 'vibevoice-asr'
-            ? 'microsoft/VibeVoice-ASR-BitNet'
-            : providerId === 'parakeet' && (!resolvedAudioOptions.model || resolvedAudioOptions.model === 'auto')
-                ? 'nvidia/parakeet-tdt_ctc-0.6b-ja'
-                : resolvedAudioOptions.model || '(未設定)';
+        const provider = providerId === 'parakeet'
+            ? 'Parakeet'
+            : providerId === 'gemini'
+                ? 'Gemini'
+                : 'OpenAI';
+        const effectiveAudioModel = providerId === 'parakeet' && (!resolvedAudioOptions.model || resolvedAudioOptions.model === 'auto')
+            ? 'nvidia/parakeet-tdt_ctc-0.6b-ja'
+            : resolvedAudioOptions.model || '(未設定)';
         const postprocessProvider = resolvedAudioOptions.postprocessAi === 'gemini'
             ? 'Gemini'
             : resolvedAudioOptions.postprocessAi === 'openai'
