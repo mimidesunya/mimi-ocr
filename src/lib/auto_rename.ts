@@ -835,7 +835,9 @@ function applyRenamePairs(pairs) {
 
 async function maybeAutoRenameDocument(sourcePath, ocrOutputPath = null, aiProvider = 'gemini', namingMode = 'general', options: any = {}) {
     const absSourcePath = path.resolve(sourcePath);
-    if (options.skipFormattedRename === true && isAutoRenameFormatted(absSourcePath, namingMode)) {
+    // 型が「自動」のときは、どちらの形でも整形済みとみなす（既に付いた名前を、判定しだいで付け直さない）。
+    const formattedModes = options.anyFormat === true ? ['general', HOUHI_NAMING_MODE] : [namingMode];
+    if (options.skipFormattedRename === true && formattedModes.some(mode => isAutoRenameFormatted(absSourcePath, mode))) {
         console.log(`[自動改名] 既に形式通りのため変更しません: ${path.basename(absSourcePath)}`);
         return absSourcePath;
     }

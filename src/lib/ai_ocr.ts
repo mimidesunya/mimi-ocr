@@ -1003,17 +1003,50 @@ function buildOcrSettingsComment(sourcePath, inputType, runtimeOptions: any = {}
 }
 
 /**
- * 中間結果の末尾メタデータから、作成時の PDF の総ページ数を読む。読めなければ null。
+ * 出力の末尾メタデータに記録した設定を読む。読めなければ null。
  */
-function readRecordedTotalPages(content) {
+function readRecordedSettings(content) {
     const comments = Array.from(String(content || '').matchAll(/<!--\s*mimi-ocr-settings\s*([\s\S]*?)-->/g));
     if (comments.length === 0) return null;
     try {
-        const total = Number(JSON.parse(comments[comments.length - 1][1])?.settings?.pages?.total);
-        return Number.isInteger(total) && total > 0 ? total : null;
+        return JSON.parse(comments[comments.length - 1][1])?.settings || null;
     } catch (_e) {
         return null;
     }
+}
+
+/**
+ * 中間結果の末尾メタデータから、作成時の PDF の総ページ数を読む。読めなければ null。
+ */
+function readRecordedTotalPages(content) {
+    const total = Number(readRecordedSettings(content)?.pages?.total);
+    return Number.isInteger(total) && total > 0 ? total : null;
+}
+
+/**
+ * 記録された出力の型（houhi・general）。記録が無ければ null。
+ * ndlocr だけの OCR は AI で整形せず、型の判定もしないので、general の記録は判定の結果として扱わない。
+ */
+function readRecordedTarget(content) {
+    const settings = readRecordedSettings(content);
+    if (settings?.target === 'houhi') return 'houhi';
+    return settings?.target === 'general' && settings.ndlocr !== 'only' ? 'general' : null;
+}
+
+/**
+ * 出力の型が「自動」の PDF で、ファイル名をどちらの形にするか。
+ * OCR のときに決めて記録した型に合わせる。記録が無ければ、読み取った最初の2頁から判定する。
+ */
+function readNamingTarget(outputPath) {
+    const content = fs.readFileSync(outputPath, 'utf-8');
+    const recorded = readRecordedTarget(content);
+    if (recorded) return recorded;
+    // 頁の区切りは、AI の出力が「### -- Begin Page 1 --」、ndlocr だけの出力が「----- Page 1 -----」。
+    const firstPages = stripOcrSettingsComments(content)
+        .split(/^(?:### -- Begin Page \d+[^\n]*|-{5} Page \d+ -{5})\s*$/m)
+        .filter(page => page.trim())
+        .slice(0, 2);
+    return detectOcrTarget(firstPages.join('\n')).target;
 }
 
 function moveStaleErrorFile(errorPath) {
@@ -1500,6 +1533,7 @@ async function pdfToText(pdfPath, batchSize = 5, startPage = 1, endPage = null, 
         }
     };
     let resumedFromErrorFile = false;
+    let resumedTarget = null;
     if (!ndlocrOnly && fs.existsSync(errorPath)) {
         const existingContent = fs.readFileSync(errorPath, 'utf-8');
         // 中間結果の作成後にページを抜き差しした PDF で再開すると、以降のページが一枚ずつずれる。
@@ -1522,6 +1556,7 @@ async function pdfToText(pdfPath, batchSize = 5, startPage = 1, endPage = null, 
             pageMap = extractPagesFromMarkdown(existingContent);
             if (pageMap.size > 0) {
                 resumedFromErrorFile = true;
+                resumedTarget = readRecordedTarget(existingContent);
                 console.log(`[情報] ${errorPath} から再開します (${pageMap.size} ページ完了済み)`);
             }
         }
@@ -1747,8 +1782,8 @@ async function pdfToText(pdfPath, batchSize = 5, startPage = 1, endPage = null, 
             }
         }
 
-        // 出力の型が「自動」なら、最初の頁の文字（ndlocr・埋め込みテキスト）から裁判書面かを決める。
-        if (ocrOptions?.targetAuto) {
+        // 裁判書面かを決めるための、最初の2頁の文字（ndlocr・埋め込みテキスト）。
+        const readTargetSampleText = async () => {
             const samplePages = pageIndices.slice(0, 2);
             let sampleText = samplePages.map(pNum => pageTextMap.get(pNum) || '').join('\n');
             if (!sampleText.trim()) {
@@ -1766,7 +1801,15 @@ async function pdfToText(pdfPath, batchSize = 5, startPage = 1, endPage = null, 
                     console.warn(`[出力の型] 判定用に ndlocr-lite を動かせませんでした: ${e.message}`);
                 }
             }
-            const decision = detectOcrTarget(sampleText);
+            return sampleText;
+        };
+
+        // 出力の型が「自動」なら、最初の頁の文字から裁判書面かを決める。
+        // 中断の続きなら、残った頁で判定し直さず、前に決めた型を引き継ぐ（1つの文書の中で型と名前が変わらないように）。
+        if (ocrOptions?.targetAuto) {
+            const decision = resumedTarget
+                ? { target: resumedTarget, resumed: true }
+                : detectOcrTarget(await readTargetSampleText());
             contextInstruction = decision.target === 'houhi' ? ocrOptions.targetAuto.houhi : ocrOptions.targetAuto.general;
             metadataOptions = {
                 ...metadataOptions,
@@ -1776,7 +1819,9 @@ async function pdfToText(pdfPath, batchSize = 5, startPage = 1, endPage = null, 
             };
             console.log(
                 `[出力の型] 自動: ${decision.target === 'houhi' ? 'houhi（裁判書面）' : 'general（一般文書）'}` +
-                (decision.insufficient ? '（最初の頁に文字が少ないため一般文書）' : `（点数 ${decision.score}: ${decision.reasons.join('、') || '手がかりなし'}）`)
+                (decision.resumed ? '（中断前の判定を引き継ぎ）'
+                    : decision.insufficient ? '（最初の頁に文字が少ないため一般文書）'
+                        : `（点数 ${decision.score}: ${decision.reasons.join('、') || '手がかりなし'}）`)
             );
         }
 
@@ -2955,6 +3000,8 @@ module.exports = {
     createIndependentRetryBudget,
     extractPagesFromMarkdown,
     readRecordedTotalPages,
+    readRecordedTarget,
+    readNamingTarget,
     stripOcrSettingsComments,
     summarizeAiResponse,
     hasUsableAiResponseText,

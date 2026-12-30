@@ -43,7 +43,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { pdfToText, docToText, docxToText, odtToText, pptxToText, imageToText, getOcrPrompt } = require('./lib/ai_ocr');
+const { pdfToText, docToText, docxToText, odtToText, pptxToText, imageToText, getOcrPrompt, readNamingTarget } = require('./lib/ai_ocr');
 const { maybeAutoRenameDocument } = require('./lib/auto_rename');
 const { loadConfig, getProviderModel, setProviderModelOverride, hasProviderApiKey } = require('./lib/gemini_client');
 const { detectOcrTarget } = require('./lib/doc_type');
@@ -348,7 +348,9 @@ async function main() {
 
         if (ocrOutputPath && autoRename) {
             try {
-                await maybeAutoRenameDocument(filePath, ocrOutputPath, aiProvider, fileTarget, { skipFormattedRename });
+                // 自動のとき、PDF の型は OCR の中で決まるので、出力に記録された型で名前の形を選ぶ。
+                const namingTarget = target === 'auto' && ext === '.pdf' ? readNamingTarget(ocrOutputPath) : fileTarget;
+                await maybeAutoRenameDocument(filePath, ocrOutputPath, aiProvider, namingTarget, { skipFormattedRename, anyFormat: target === 'auto' });
             } catch (err) {
                 console.warn(`[警告] 自動改名に失敗しました: ${path.basename(filePath)} / ${err.message}`);
             }

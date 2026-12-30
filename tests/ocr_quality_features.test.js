@@ -211,6 +211,124 @@ test('pdfToText: hint mode, automatic target, a runaway page is re-read, the cha
     }
 });
 
+// ---- 自動で決めた型と、ファイル名の形 ----
+
+const COURT_PAGE = '令和8年(ワ)第412号 損害賠償請求事件\n原告 山田一郎 被告 川上次郎\n準備書面(3) 横浜地方裁判所第7民事部 御中\n令和8年3月1日';
+const FLYER_PAGE = '夏まつりのお知らせ\n8月1日の夕方から公園で開きます。飲み物は各自でご用意ください。';
+
+async function writeBlankPdf(pdfPath, pageCount) {
+    const pdf = await PDFDocument.create();
+    const font = await pdf.embedFont(StandardFonts.Helvetica);
+    for (let i = 0; i < pageCount; i++) pdf.addPage([612, 792]).drawText(`page ${i + 1}`, { x: 40, y: 700, size: 12, font });
+    fs.writeFileSync(pdfPath, await pdf.save());
+}
+
+function settingsComment(settings) {
+    return `<!-- mimi-ocr-settings\n${JSON.stringify({ tool: 'mimi-ocr', settings })}\n-->`;
+}
+
+test('CLI: with the automatic target, a court PDF gets the houhi file name and other PDFs the general one', async () => {
+    const { spawnSync } = require('child_process');
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mimi-ocr-naming-'));
+    try {
+        // AI の代わり。名前の判定には日付と表題を返し、頁の読み取りには添えられた ndlocr の読みを返す。
+        const stubPath = path.join(tempDir, 'stub.js');
+        fs.writeFileSync(stubPath, `
+const GeminiBatchProcessor = require(${JSON.stringify(path.resolve(__dirname, '../dist/src/lib/gemini_batch.js'))});
+GeminiBatchProcessor.prototype.runSync = async requests => requests.map(request => {
+    const text = (request.request || request).contents[0].parts.map(part => part.text || '').join('\\n');
+    const naming = text.includes('ファイル名用のメタデータ');
+    const court = text.includes('第412号');
+    const answer = naming
+        ? JSON.stringify({ date: '2026-03-01', documentType: court ? '法務' : 'ちらし', isEvidence: false, evidenceLabel: '', title: court ? '準備書面3' : '夏まつりのお知らせ' })
+        : '### -- Begin Page 1 --\\n\\n' + (court ? ${JSON.stringify(COURT_PAGE)} : ${JSON.stringify(FLYER_PAGE)}) + '\\n\\n### -- End --';
+    return { response: { candidates: [{ content: { parts: [{ text: answer }] }, finishReason: 'STOP' }] }, error: null };
+});
+`);
+        const run = async (name, pageText, extraArgs = []) => {
+            const dir = path.join(tempDir, name);
+            fs.mkdirSync(dir);
+            const configPath = path.join(dir, 'config.json');
+            fs.writeFileSync(configPath, JSON.stringify({
+                providers: { gemini: { apiKey: 'synthetic-test-key', chatModels: ['gemini-3.1-flash-lite'] } },
+                tools: { rootDir: path.join(dir, 'tools'), ndlocrLite: { repoPath: writeFakeNdlocr(dir, { 1: pageText }), pythonPath: process.execPath, parallelJobs: 1, imageDpi: 72 } }
+            }));
+            const inputDir = path.join(dir, 'in');
+            fs.mkdirSync(inputDir);
+            await writeBlankPdf(path.join(inputDir, 'scan.pdf'), 1);
+            const result = spawnSync(process.execPath, ['-r', stubPath, path.resolve(__dirname, '../dist/src/ocr.js'), path.join(inputDir, 'scan.pdf'), '--mode', 'sync', '--auto_rename', ...extraArgs], {
+                cwd: dir, encoding: 'utf8', env: { ...process.env, MIMI_OCR_CONFIG: configPath },
+            });
+            assert.equal(result.status, 0, result.stdout + result.stderr);
+            return fs.readdirSync(inputDir).filter(file => /\.pdf$|_paged\.md$/.test(file) && !file.endsWith('_検索可能.pdf')).sort();
+        };
+
+        assert.deepEqual(await run('court', COURT_PAGE), ['2026-03-01_準備書面3.pdf', '2026-03-01_準備書面3_paged.md']);
+        assert.deepEqual(await run('flyer', FLYER_PAGE), ['2026-03-01_ちらし_夏まつりのお知らせ.pdf', '2026-03-01_ちらし_夏まつりのお知らせ_paged.md']);
+        assert.deepEqual(await run('forced', COURT_PAGE, ['--target', 'general']), ['2026-03-01_法務_準備書面3.pdf', '2026-03-01_法務_準備書面3_paged.md'], 'an explicit target wins');
+        assert.deepEqual(await run('free', COURT_PAGE, ['--ndlocr_only']), ['2026-03-01_準備書面3.pdf', '2026-03-01_準備書面3_paged.md'], 'ndlocr only: judged from the text');
+    } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+});
+
+test('naming target: the recorded type is used, and the text decides when nothing was recorded', () => {
+    const { readNamingTarget, readRecordedTarget } = require('../dist/src/lib/ai_ocr.js');
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mimi-ocr-naming-target-'));
+    try {
+        const target = (pageText, settings) => {
+            const filePath = path.join(tempDir, 'x_paged.md');
+            fs.writeFileSync(filePath, `### -- Begin Page 1 --\n${pageText}\n### -- End --\n${settings ? settingsComment(settings) : ''}\n`);
+            return readNamingTarget(filePath);
+        };
+        assert.equal(target(FLYER_PAGE, { target: 'houhi', targetAuto: true, ndlocr: 'hint' }), 'houhi');
+        assert.equal(target(COURT_PAGE, { target: 'general', targetAuto: true, ndlocr: 'hint' }), 'general');
+        assert.equal(target(COURT_PAGE, { target: 'general', targetAuto: true, ndlocr: 'only' }), 'houhi');
+        assert.equal(target(COURT_PAGE, null), 'houhi');
+        assert.equal(target(FLYER_PAGE, null), 'general');
+        assert.equal(readRecordedTarget('<!-- mimi-ocr-settings\n{broken\n-->'), null);
+    } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+});
+
+test('resuming keeps the type decided before the interruption', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mimi-ocr-resume-target-'));
+    const previousConfigPath = process.env.MIMI_OCR_CONFIG;
+    const GeminiBatchProcessor = require('../dist/src/lib/gemini_batch.js');
+    const originalRunSync = GeminiBatchProcessor.prototype.runSync;
+    const { pdfToText } = require('../dist/src/lib/ai_ocr.js');
+    const prompts = [];
+    try {
+        const configPath = path.join(tempDir, 'config.json');
+        fs.writeFileSync(configPath, JSON.stringify({
+            providers: { gemini: { apiKey: 'synthetic-test-key', chatModels: ['gemini-3.1-flash-lite'] } },
+            tools: { rootDir: path.join(tempDir, 'tools'), ndlocrLite: { repoPath: writeFakeNdlocr(tempDir, { 1: COURT_PAGE, 2: FLYER_PAGE }), pythonPath: process.execPath, parallelJobs: 1, imageDpi: 72 } }
+        }));
+        process.env.MIMI_OCR_CONFIG = configPath;
+        const pdfPath = path.join(tempDir, 'brief.pdf');
+        await writeBlankPdf(pdfPath, 2);
+        // 1頁目は済み、2頁目（裁判書面の手がかりが無い頁）が残っている。
+        fs.writeFileSync(path.join(tempDir, 'brief_ERROR_paged.md'),
+            `### -- Begin Page 1 --\n${COURT_PAGE}\n### -- End --\n\n${settingsComment({ target: 'houhi', targetAuto: true, ndlocr: 'hint', pages: { total: 2 } })}\n`);
+        GeminiBatchProcessor.prototype.runSync = async requests => requests.map(request => {
+            prompts.push(request.contents[0].parts.map(part => part.text || '').join('\n'));
+            return { response: { candidates: [{ content: { parts: [{ text: `### -- Begin Page 1 --\n\n${FLYER_PAGE}\n\n### -- End --` }] }, finishReason: 'STOP' }] }, error: null };
+        });
+        const resultPath = await pdfToText(pdfPath, 1, 1, null, 'GENERAL-CONTEXT', 'gemini', 'sync', true, false, false, {}, {
+            ndlocrHint: true,
+            targetAuto: { houhi: 'HOUHI-CONTEXT', general: 'GENERAL-CONTEXT', houhiContextFile: 'houhi_sample.md' }
+        });
+        assert.ok(prompts.length > 0 && prompts.every(prompt => prompt.includes('HOUHI-CONTEXT')));
+        assert.match(fs.readFileSync(resultPath, 'utf8'), /"target": "houhi"/);
+    } finally {
+        GeminiBatchProcessor.prototype.runSync = originalRunSync;
+        if (previousConfigPath === undefined) delete process.env.MIMI_OCR_CONFIG;
+        else process.env.MIMI_OCR_CONFIG = previousConfigPath;
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+});
+
 test('CLI without any API key reads with ndlocr-lite only (the free path)', async () => {
     const { spawnSync } = require('child_process');
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mimi-ocr-free-path-'));
