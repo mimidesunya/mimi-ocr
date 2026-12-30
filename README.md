@@ -51,7 +51,7 @@ npm install
 Copy-Item config.template.json config.json
 ```
 
-GUI上部の「設定」から API キーとモデル名の上書きを設定できます。Gemini OCRは優先順に3モデルまで指定でき、技術的失敗時は未解決ページだけを次モデルへ送ります。「APIキー」タブには、Gemini / OpenAI / Claude のキー取得手順もあります。アプリ標準値は `app.defaults.json` に入っています。
+GUI上部の「設定」から API キーとモデル名の上書きを設定できます。Gemini OCRは優先順に3モデルまで指定でき、技術的失敗時は未解決ページだけを次モデルへ送ります。「APIキー」タブには、Gemini / OpenAI / Claude のキー取得手順もあります。API キーは、クレジット切れに備えて「キーを追加」で予備を登録でき、上のキーから順に使います（順番は ▲▼ で入れ替えます）（[docs/configuration.md](docs/configuration.md) の「予備の API キー」）。アプリ標準値は `app.defaults.json` に入っています。
 
 ### 3. GUI を起動する
 

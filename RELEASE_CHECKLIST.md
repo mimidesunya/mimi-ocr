@@ -8,22 +8,33 @@
 - [ ] npm run build:launcher
 - [ ] npm run build:release:windows
 
+## 自動テスト
+
+- [ ] npm test
+
 ## CLI Smoke Test
 
-- [ ] npm run ocr -- .\tests\fixtures\pdf\sample.pdf
-- [ ] npm run ocr -- .\tests\fixtures\pdf\sample.pdf --ndlocr
-- [ ] npm run ocr -- .\tests\fixtures\pdf\sample.pdf --ndlocr_only
-- [ ] npm run ocr -- .\tests\fixtures\pdf\sample.pdf --ai gemini
-- [ ] npm run ocr -- .\tests\fixtures\pdf\sample.pdf --ai claude
-- [ ] npm run ocr -- .\tests\fixtures\pdf\sample.pdf --ai openai
-- [ ] npm run merge -- .\tests\golden\ocr\sample_paged.md
-- [ ] npm run split -- .\tests\fixtures\pdf\sample.pdf --json-file .\tests\fixtures\split\sample_split.json
-- [ ] npm run deblank -- .\tests\fixtures\pdf\sample.pdf
-- [ ] npm run stitch -- .\tests\fixtures\scanned\split_scan.pdf
-- [ ] npm run pdf-pages -- --pages 1-2 .\tests\fixtures\pdf\sample.pdf
-- [ ] npm run transcribe -- .\tests\fixtures\audio\meeting.m4a
-- [ ] npm run transcribe -- .\tests\fixtures\audio\meeting.wav --provider=parakeet --postprocess-ai=off
-- [ ] npm run transcribe -- .\tests\fixtures\audio\meeting.wav --provider=parakeet --postprocess-ai=gemini
+サンプルのファイルはリポジトリに入っていません（`tests/fixtures/` と `tests/golden/` にあるのは置き場の説明だけです）。合成したもの、公開されているもの、十分に墨消ししたものを手元に用意し、下の `<...>` をそのパスに置き換えて実行します。用意できなかった項目は、未実行として理由を残します。
+
+- `<PDF>`: 数頁の PDF。OCR にかけると、同じフォルダに `<PDF名>_paged.md` ができます
+- `<分割定義JSON>`: 文書分割の定義（`docs/usage.md` の形式）
+- `<分割スキャンPDF>`: 1枚の原稿を何枚かに分けて読み取った PDF
+- `<音声>`: 数分の音声ファイル（m4a・wav など）
+
+- [ ] npm run ocr -- `<PDF>`
+- [ ] npm run ocr -- `<PDF>` --ndlocr
+- [ ] npm run ocr -- `<PDF>` --ndlocr_only
+- [ ] npm run ocr -- `<PDF>` --ai gemini
+- [ ] npm run ocr -- `<PDF>` --ai claude
+- [ ] npm run ocr -- `<PDF>` --ai openai
+- [ ] npm run merge -- `<PDF名>_paged.md`
+- [ ] npm run split -- `<PDF>` --json-file `<分割定義JSON>`
+- [ ] npm run deblank -- `<PDF>`
+- [ ] npm run stitch -- `<分割スキャンPDF>`
+- [ ] npm run pdf-pages -- --pages 1-2 `<PDF>`
+- [ ] npm run transcribe -- `<音声>`
+- [ ] npm run transcribe -- `<音声>` --provider=parakeet --postprocess-ai=off
+- [ ] npm run transcribe -- `<音声>` --provider=parakeet --postprocess-ai=gemini
 
 ## GUI Smoke Test
 
@@ -34,6 +45,8 @@
 - [ ] GUI から白紙除去を実行
 - [ ] GUI から PDF ページ抽出を実行
 - [ ] GUI から分割スキャン復元を実行
+- [ ] GUI の音声認識で Parakeet を選ぶと「Chat APIで全体補正」のチェックが外れ、実行コマンドに `--postprocess-ai=off` が出る
+- [ ] 実行中にコンソールウィンドウを閉じると、CLI（node）とその先の ffmpeg・Python が残らない
 - [ ] API キー未設定時の表示を確認
 - [ ] 外部ツール未準備時の表示を確認
 

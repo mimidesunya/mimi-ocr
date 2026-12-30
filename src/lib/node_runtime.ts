@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
 
 function isExecutableFile(filePath: string) {
     try {
@@ -63,8 +64,28 @@ function getScriptNodeRuntime(options: any = {}) {
     return { command: platform === 'win32' ? 'node' : 'node', electronAsNode: false };
 }
 
+// 子プロセスを止める。止める相手がいなければ false。
+// Windows の child.kill() は直接の子しか止めないので、taskkill /T でその先の子（ffmpeg・Python など）ごと止める。
+function killProcessTree(child: any, platform = process.platform) {
+    if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return false;
+    if (platform === 'win32') {
+        const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+        const taskkill = path.join(systemRoot, 'System32', 'taskkill.exe');
+        const result = spawnSync(isExecutableFile(taskkill) ? taskkill : 'taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+            timeout: 10000,
+        });
+        if (!result.error && result.status === 0) return true;
+    }
+    try {
+        return child.kill();
+    } catch (_err) {
+        return false;
+    }
+}
+
 module.exports = {
-    findOnPath,
     getScriptNodeRuntime,
-    isElectronExecutable,
+    killProcessTree,
 };

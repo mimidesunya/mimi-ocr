@@ -2,12 +2,12 @@ const { app, BrowserWindow, ipcMain, shell, dialog, screen, clipboard } = requir
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const { findConfigPath, findAppDefaultsPath, loadAppDefaults, loadUserConfig, loadConfig, getProviderModel } = require('../lib/gemini_client');
-const { getScriptNodeRuntime } = require('../lib/node_runtime');
+const { findConfigPath, findAppDefaultsPath, loadAppDefaults, loadUserConfig, loadConfig, getProviderModel, hasProviderApiKey } = require('../lib/gemini_client');
+const { getScriptNodeRuntime, killProcessTree } = require('../lib/node_runtime');
 const { resolveAudioExecutionOptions } = require('./audio_model_state');
 
-// コンソールウィンドウの管理
-let consoleWindows = new Map();
+// 実行中の CLI。コンソールウィンドウを閉じるか、アプリを終えるときに止める。
+const runningChildren = new Set();
 
 // メインウィンドウの管理（設定画面を開くときに一時的に大きくする）
 let mainWindow = null;
@@ -149,29 +149,17 @@ function isNdlocrLiteInstalled(toolsRoot) {
     return fs.existsSync(venvCommand) || fs.existsSync(path.join(toolsRoot, 'ndlocr-lite', 'src', 'ocr.py'));
 }
 
+// キーの有無は CLI と同じ決まりで見る（apiKey・予備の apiKeys・環境変数）。
 function hasGeminiApiKey() {
-    const config = loadConfig() || {};
-    return Boolean(
-        config?.providers?.gemini?.apiKey ||
-        process.env.GEMINI_API_KEY ||
-        process.env.GOOGLE_API_KEY
-    );
+    return hasProviderApiKey('gemini');
 }
 
 function hasClaudeApiKey() {
-    const config = loadConfig() || {};
-    return Boolean(
-        config?.providers?.claude?.apiKey ||
-        process.env.ANTHROPIC_API_KEY
-    );
+    return hasProviderApiKey('claude');
 }
 
 function hasOpenaiApiKey() {
-    const config = loadConfig() || {};
-    return Boolean(
-        config?.providers?.openai?.apiKey ||
-        process.env.OPENAI_API_KEY
-    );
+    return hasProviderApiKey('openai');
 }
 
 function getRuntimeModelOptions() {
@@ -212,17 +200,12 @@ function getBundledNodePath(projectRoot) {
 }
 
 function createWindow() {
-    const iconPath = process.platform === 'darwin' 
-        ? path.join(__dirname, '../../bin/MIMI OCR.app/Contents/Resources/app.icns')
-        : path.join(__dirname, '../../bin/MIMI OCR.app/Contents/Resources/app.icns');
-    
     const win = new BrowserWindow({
         width: DEFAULT_WINDOW_SIZE.width,
         height: DEFAULT_WINDOW_SIZE.height,
         minWidth: 380,
         minHeight: 480,
         resizable: true,
-        icon: fs.existsSync(iconPath) ? iconPath : undefined,
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
             nodeIntegration: false,
@@ -248,14 +231,9 @@ function createWindow() {
 }
 
 function createConsoleWindow(taskName, fileCount) {
-    const iconPath = process.platform === 'darwin' 
-        ? path.join(__dirname, '../../bin/MIMI OCR.app/Contents/Resources/app.icns')
-        : path.join(__dirname, '../../bin/MIMI OCR.app/Contents/Resources/app.icns');
-    
     const consoleWin = new BrowserWindow({
         width: 800,
         height: 500,
-        icon: fs.existsSync(iconPath) ? iconPath : undefined,
         webPreferences: {
             preload: path.join(__dirname, 'console_preload.js'),
             nodeIntegration: false,
@@ -295,6 +273,12 @@ app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {
         app.quit();
     }
+});
+
+// アプリを終えるときに、実行中の CLI を残さない。
+app.on('will-quit', () => {
+    for (const child of runningChildren) killProcessTree(child);
+    runningChildren.clear();
 });
 
 // スクリプト定義
@@ -713,6 +697,7 @@ ipcMain.handle('execute-script', async (event, {
             windowsHide: true,
             env: childEnv
         });
+        runningChildren.add(childProcess);
 
         let stdout = '';
         let stderr = '';
@@ -722,6 +707,27 @@ ipcMain.handle('execute-script', async (event, {
                 consoleWin.webContents.send(channel, data);
             }
         };
+
+        // 分割定義・コンテキストの一時ファイルを消す（正常終了でも、起動の失敗でも）。
+        const removeTempFiles = () => {
+            for (const tempFile of [splitJsonTempFile, contextTempFile]) {
+                if (!tempFile) continue;
+                try { fs.unlinkSync(tempFile); } catch (_) {}
+            }
+        };
+
+        // コンソールウィンドウを閉じたら、実行中の CLI を、その先の ffmpeg・Python ごと止める。
+        let stoppedByUser = false;
+        const stopChild = () => {
+            if (!runningChildren.has(childProcess)) return;
+            stoppedByUser = true;
+            killProcessTree(childProcess);
+        };
+        if (consoleWin.isDestroyed()) {
+            stopChild();
+        } else {
+            consoleWin.once('closed', stopChild);
+        }
 
         let lineBuffer = '';
         childProcess.stdout.on('data', (data) => {
@@ -759,6 +765,7 @@ ipcMain.handle('execute-script', async (event, {
         });
 
         childProcess.on('close', (code) => {
+            runningChildren.delete(childProcess);
             const setAutoClose = () => {
                 if (!consoleWin.isDestroyed()) {
                     consoleWin.webContents.send('console-info', 'このウィンドウは10分後に自動的に閉じます');
@@ -768,12 +775,11 @@ ipcMain.handle('execute-script', async (event, {
                 }
             };
 
-            // 分割ツールの一時ファイルを削除
-            if (splitJsonTempFile) {
-                try { require('fs').unlinkSync(splitJsonTempFile); } catch (_) {}
-            }
-            if (contextTempFile) {
-                try { require('fs').unlinkSync(contextTempFile); } catch (_) {}
+            removeTempFiles();
+
+            if (stoppedByUser) {
+                resolve({ success: false, cancelled: true, output: stdout, error: stderr, code });
+                return;
             }
 
             // 照合で食い違いがあれば、レポートを開いて確かめる所を示す。
@@ -801,6 +807,8 @@ ipcMain.handle('execute-script', async (event, {
         });
 
         childProcess.on('error', (error) => {
+            runningChildren.delete(childProcess);
+            removeTempFiles();
             safeSend('console-error', `プロセスエラー: ${error.message}`);
             safeSend('console-complete', false);
             resolve({ success: false, output: stdout, error: error.message, code: -1 });

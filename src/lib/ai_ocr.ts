@@ -22,14 +22,6 @@ function getAiModelLabel(aiProvider) {
     return `${aiProvider} / モデル: ${model || '(未設定)'}`;
 }
 
-function formatTime(ms) {
-    const seconds = Math.floor(ms / 1000);
-    const h = Math.floor(seconds / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    const s = seconds % 60;
-    return [h, m, s].map(v => v.toString().padStart(2, '0')).join(':');
-}
-
 /**
  * 文字の無いページについて AI に書かせる注記。
  *
@@ -271,7 +263,7 @@ function estimateRequestsPayloadBytes(requests) {
     return total;
 }
 
-async function runBatches(requests, metadata, batchProcessor, progressState, persistenceFile, processMode = 'batch', modelId = null) {
+async function runBatches(requests, batchProcessor, progressState, persistenceFile, processMode = 'batch', modelId = null) {
     modelId = modelId || getGeminiChatModel();
     if (processMode === 'sync') {
         console.log(`[同期] ${requests.length} 件のリクエストを同期モードで処理中...`);
@@ -317,6 +309,26 @@ async function runOpenAIBatch(requests, progressState, processMode = 'batch', pe
         console.log(`[OpenAI バッチ] ${requests.length} 件のリクエストをBatch APIで処理中...`);
         return await processor.runFileBatch(requests, progressState, persistencePath);
     }
+}
+
+// 応答の本文。画像などの部品には text が無いので、文字の部品だけをつなぐ（"undefined" が混ざらないように）。
+function responseText(response) {
+    const parts = response?.candidates?.[0]?.content?.parts;
+    return (Array.isArray(parts) ? parts : []).map(part => (typeof part?.text === 'string' ? part.text : '')).join('');
+}
+
+// 文書に埋め込まれた画像のうち、AI に送れる形式の MIME。送れない形式は ''。
+// 以前は知らない拡張子をすべて image/jpeg として送っていたので、EMF や TIFF を含む文書がリクエストごと拒まれた。
+const EMBEDDED_IMAGE_MIME_TYPES = {
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+};
+
+function embeddedImageMimeType(entryName) {
+    return EMBEDDED_IMAGE_MIME_TYPES[path.extname(String(entryName || '')).toLowerCase()] || '';
 }
 
 // 単一または少数のリクエスト用ヘルパー（Word文書用）
@@ -417,7 +429,6 @@ async function runGeminiRequestsWithRecoveryTransport(
         } else {
             groupResults = await runBatches(
                 groupRequests,
-                group.positions.map(index => metadata[index]),
                 batchProcessor,
                 progressState,
                 persistenceFile,
@@ -524,6 +535,26 @@ function isExplicitSafetyStop(response) {
 function isRecitationStop(response) {
     return (Array.isArray(response?.candidates) ? response.candidates : [])
         .some(candidate => String(candidate?.finishReason || '').trim().toUpperCase() === 'RECITATION');
+}
+
+/**
+ * 出力の上限（MAX_TOKENS）で応答が途中で切れたか。
+ *
+ * 切れた応答は最後の頁の末尾が欠けている。End マーカーが無いだけの「ゆらぎ」と見分けが付かず、
+ * そのまま採用すると欠けた頁が完了扱いになるので、切れた頁は読み直す。
+ * Claude の stop_reason: max_tokens と OpenAI の finish_reason: length も、各クライアントが MAX_TOKENS に直している。
+ */
+function isOutputLimitStop(response) {
+    return (Array.isArray(response?.candidates) ? response.candidates : [])
+        .some(candidate => String(candidate?.finishReason || '').trim().toUpperCase() === 'MAX_TOKENS');
+}
+
+// 上限で切れた応答のうち、途中で切れた頁（本文を持つ最後の頁）。End マーカーで終わっていれば、切れた頁は無い。
+function findOutputLimitCutPage(rawText, usefulPages) {
+    const text = String(rawText || '').trimEnd();
+    if (!text || /### -- End\b[^\n]*--$/.test(text)) return null;
+    const pages = Array.isArray(usefulPages) ? usefulPages : [];
+    return pages.length > 0 ? pages[pages.length - 1] : null;
 }
 
 // A refusal (prompt block / SAFETY finish) moves through safetyModelPriority,
@@ -1429,7 +1460,20 @@ async function pdfToText(pdfPath, batchSize = 5, startPage = 1, endPage = null, 
     let pdfBuffer = null;
     let pdfLibLoadFailed = false;
     
-    const actualEndPage = endPage || totalPages;
+    // ページ範囲は PDF の総ページ数に合わせる。範囲が PDF の外なら、空の結果を成功として書かずに止める。
+    if (!Number.isInteger(startPage) || startPage < 1) {
+        throw new Error(`開始ページの指定が正しくありません: ${startPage}`);
+    }
+    if (endPage !== null && endPage !== undefined && (!Number.isInteger(endPage) || endPage < startPage)) {
+        throw new Error(`終了ページの指定が正しくありません: ${endPage}（開始ページ ${startPage}）`);
+    }
+    if (startPage > totalPages) {
+        throw new Error(`開始ページ ${startPage} が総ページ数 ${totalPages} を超えています: ${path.basename(pdfPath)}`);
+    }
+    if (endPage && endPage > totalPages) {
+        console.log(`[情報] 終了ページ ${endPage} は総ページ数を超えているので、${totalPages} ページまで処理します。`);
+    }
+    const actualEndPage = Math.min(endPage || totalPages, totalPages);
     console.log(`[情報] 処理開始: ${pdfPath} (${totalPages} ページ中 ${startPage} から ${actualEndPage} ページまで)`);
 
     // normalPath は関数冒頭で定義済み
@@ -1853,6 +1897,10 @@ async function pdfToText(pdfPath, batchSize = 5, startPage = 1, endPage = null, 
         const MAX_SUSPECT_RETRIES = 1;
         const suspectAttempts = new Map();
         const suspectFallback = new Map();
+        // 出力の上限で切れた頁も同じ形で読み直し、何度読んでも切れるなら、切れた本文を採用して要確認に残す。
+        const MAX_CUT_RETRIES = 2;
+        const cutAttempts = new Map();
+        const cutFallback = new Map();
         // すべてのモデルに拒否されたページ。ループの後で ndlocr-lite の結果を採用する。
         const aiRefusedPages = new Set<number>();
 
@@ -1981,7 +2029,16 @@ async function pdfToText(pdfPath, batchSize = 5, startPage = 1, endPage = null, 
             }
         };
 
+        // 同期モードは数件ずつ区切って送り、区切りごとに途中結果を保存する。
+        // まとめて送ると、途中で止まったときに、読み終えた頁まで残らない（同期モードは1件ずつ順に送るので、区切っても遅くならない）。
+        const SYNC_SAVE_WINDOW = 4;
+
         while (pendingIndices.length > 0) {
+            let laterIndices = [];
+            if (processMode === 'sync' && pendingIndices.length > SYNC_SAVE_WINDOW) {
+                laterIndices = pendingIndices.slice(SYNC_SAVE_WINDOW);
+                pendingIndices = pendingIndices.slice(0, SYNC_SAVE_WINDOW);
+            }
             const currentRequests = pendingIndices.map(i => requests[i]);
             const currentMetadata = pendingIndices.map(i => batchMetadata[i]);
             const currentAttempts = pendingIndices.map(i => retryBudget.begin(i));
@@ -2040,7 +2097,7 @@ async function pdfToText(pdfPath, batchSize = 5, startPage = 1, endPage = null, 
                     }
                 }
 
-                pendingIndices = nextPendingIndices;
+                pendingIndices = laterIndices.concat(nextPendingIndices);
                 if (pageMap.size > 0 || pageErrorMap.size > 0) {
                     saveIntermediateResults();
                 }
@@ -2075,6 +2132,22 @@ async function pdfToText(pdfPath, batchSize = 5, startPage = 1, endPage = null, 
                     );
                     const normalized = assessment.normalized;
                     const strictMarkerMatch = normalized.beginCount === meta.numPages && normalized.endCount === meta.numPages;
+
+                    // 出力の上限で切れた頁は末尾が欠けているので、採用せずに読み直す。
+                    const cutPage = isOutputLimitStop(result.response) ? findOutputLimitCutPage(text, assessment.usefulPages) : null;
+                    if (cutPage !== null && (cutAttempts.get(cutPage) || 0) < MAX_CUT_RETRIES) {
+                        // 長いほうの本文を控えておく（読み直しが実らなかったときに戻す）。
+                        const cutBlock = pageMap.get(cutPage);
+                        if (String(cutBlock || '').length > String(cutFallback.get(cutPage) || '').length) {
+                            cutFallback.set(cutPage, cutBlock);
+                        }
+                        cutAttempts.set(cutPage, (cutAttempts.get(cutPage) || 0) + 1);
+                        pageMap.delete(cutPage);
+                        assessment.usefulPages = assessment.usefulPages.filter(pageNum => pageNum !== cutPage);
+                        assessment.unresolvedPages = meta.pages.filter(pageNum => !pageMap.has(pageNum));
+                        setPageErrorForPages([cutPage], `出力の上限（MAX_TOKENS）で応答が途中で切れました。応答診断: ${responseDiagnostic}`);
+                        console.warn(`[検知] ページ ${cutPage}: 出力の上限で応答が途中で切れました。このページを読み直します。`);
+                    }
 
                     if (recitationStop) {
                         const detail = `Geminiが引用判定（RECITATION）で本文を返しませんでした。公開済みの文章（ウェブ記事の印刷など）と一致するページで、確率的に起きます。応答診断: ${responseDiagnostic}`;
@@ -2226,9 +2299,9 @@ async function pdfToText(pdfPath, batchSize = 5, startPage = 1, endPage = null, 
                 }
             }
 
-            pendingIndices = nextPendingIndices;
+            pendingIndices = laterIndices.concat(nextPendingIndices);
 
-            // リトライ間で中間結果を保存（クラッシュ耐性）
+            // 区切りごと・リトライ間で中間結果を保存（クラッシュ耐性）
             if (pendingIndices.length > 0 && (pageMap.size > 0 || pageErrorMap.size > 0)) {
                 saveIntermediateResults();
             }
@@ -2256,8 +2329,20 @@ async function pdfToText(pdfPath, batchSize = 5, startPage = 1, endPage = null, 
             pageMap.set(pageNum, fallbackBlock);
             pageErrorMap.delete(pageNum);
         }
+        // 何度読んでも出力の上限で切れた頁は、切れた本文を採用して要確認に残す（何も残らないよりはよい）。
+        const cutFallbackPages = [];
+        for (const [pageNum, fallbackBlock] of cutFallback) {
+            if (pageMap.has(pageNum) || !fallbackBlock) continue;
+            pageMap.set(pageNum, fallbackBlock);
+            pageErrorMap.delete(pageNum);
+            cutFallbackPages.push(pageNum);
+        }
         // 最後に残った疑わしい頁を metadata とログに残す。
         runInfo.suspectPages = findSuspectPages(pageMap, pageIndices, pageTextMap);
+        for (const pageNum of cutFallbackPages.sort((a, b) => a - b)) {
+            if (runInfo.suspectPages.some(item => item.page === pageNum)) continue;
+            runInfo.suspectPages.push({ page: pageNum, reason: '出力の上限で本文が途中で切れています' });
+        }
         if (runInfo.suspectPages.length > 0) {
             for (const item of runInfo.suspectPages) {
                 console.warn(`[要確認] ページ ${item.page}: ${item.reason}。画像で確かめてください。`);
@@ -2464,7 +2549,7 @@ async function docToText(docPath, contextInstruction = "", aiProvider = "gemini"
         
         console.log(`[情報] テキスト抽出完了 (${extractedText.length} 文字)`);
 
-        const batchProcessor = aiProvider === 'claude' ? null : new GeminiBatchProcessor();
+        const batchProcessor = aiProvider === 'gemini' ? new GeminiBatchProcessor() : null;
         const progressState = {
             completed: 0,
             total: 1,
@@ -2481,7 +2566,7 @@ async function docToText(docPath, contextInstruction = "", aiProvider = "gemini"
         const result = results[0];
 
         if (!result.error && result.response?.candidates?.[0]?.content?.parts) {
-            let text = result.response.candidates[0].content.parts.map(p => p.text).join('');
+            let text = responseText(result.response);
             writeTextFileWithContext(normalPath, appendOcrSettingsComment(text, docPath, 'doc', {
                 ...metadataOptions,
                 usage,
@@ -2524,12 +2609,9 @@ async function docxToText(docxPath, contextInstruction = "", aiProvider = "gemin
         const entries = zip.getEntries();
         for (const entry of entries) {
             if (entry.entryName.startsWith("word/media/") && !entry.isDirectory) {
+                const mimeType = embeddedImageMimeType(entry.entryName);
+                if (!mimeType) continue; // AI に送れない形式（EMF・WMF・TIFF・SVG など）は送らない
                 const buffer = entry.getData();
-                const ext = path.extname(entry.entryName).toLowerCase();
-                let mimeType = "image/jpeg"; // default
-                if (ext === ".png") mimeType = "image/png";
-                else if (ext === ".webp") mimeType = "image/webp";
-                else if (ext === ".gif") mimeType = "image/gif";
 
                 dataParts.push({
                     inlineData: {
@@ -2540,7 +2622,7 @@ async function docxToText(docxPath, contextInstruction = "", aiProvider = "gemin
             }
         }
 
-        const batchProcessor = aiProvider === 'claude' ? null : new GeminiBatchProcessor();
+        const batchProcessor = aiProvider === 'gemini' ? new GeminiBatchProcessor() : null;
         const progressState = {
             completed: 0,
             total: 1,
@@ -2561,7 +2643,7 @@ async function docxToText(docxPath, contextInstruction = "", aiProvider = "gemin
         const result = results[0];
 
         if (!result.error && result.response?.candidates?.[0]?.content?.parts) {
-            let text = result.response.candidates[0].content.parts.map(p => p.text).join('');
+            let text = responseText(result.response);
             writeTextFileWithContext(normalPath, appendOcrSettingsComment(text, docxPath, 'docx', {
                 ...metadataOptions,
                 usage,
@@ -2610,13 +2692,9 @@ async function odtToText(odtPath, contextInstruction = "", aiProvider = "gemini"
         const entries = zip.getEntries();
         for (const entry of entries) {
             if (entry.entryName.startsWith("Pictures/") && !entry.isDirectory) {
+                const mimeType = embeddedImageMimeType(entry.entryName);
+                if (!mimeType) continue; // AI に送れない形式（EMF・WMF・TIFF・SVG など）は送らない
                 const buffer = entry.getData();
-                const ext = path.extname(entry.entryName).toLowerCase();
-                let mimeType = "image/jpeg";
-                if (ext === ".png") mimeType = "image/png";
-                else if (ext === ".webp") mimeType = "image/webp";
-                else if (ext === ".gif") mimeType = "image/gif";
-                else if (ext === ".svg") continue; // SVGはスキップ
 
                 dataParts.push({
                     inlineData: {
@@ -2627,7 +2705,7 @@ async function odtToText(odtPath, contextInstruction = "", aiProvider = "gemini"
             }
         }
 
-        const batchProcessor = aiProvider === 'claude' ? null : new GeminiBatchProcessor();
+        const batchProcessor = aiProvider === 'gemini' ? new GeminiBatchProcessor() : null;
         const progressState = { completed: 0, total: 1, startTime: Date.now() };
 
         const prompt = getWordPrompt(contextInstruction); // Word用プロンプトを流用（XML→Markdown変換として十分）
@@ -2646,7 +2724,7 @@ async function odtToText(odtPath, contextInstruction = "", aiProvider = "gemini"
         const result = results[0];
 
         if (!result.error && result.response?.candidates?.[0]?.content?.parts) {
-            let text = result.response.candidates[0].content.parts.map(p => p.text).join('');
+            let text = responseText(result.response);
             writeTextFileWithContext(normalPath, appendOcrSettingsComment(text, odtPath, 'odt', {
                 ...metadataOptions,
                 usage,
@@ -2743,13 +2821,9 @@ async function pptxToText(pptxPath, contextInstruction = "", aiProvider = "gemin
         // 3. 画像ファイルの抽出 (ppt/media/ 内)
         for (const entry of entries) {
             if (entry.entryName.startsWith("ppt/media/") && !entry.isDirectory) {
+                const mimeType = embeddedImageMimeType(entry.entryName);
+                if (!mimeType) continue; // AI に送れない形式（EMF・WMF・TIFF・SVG など）は送らない
                 const buffer = entry.getData();
-                const ext = path.extname(entry.entryName).toLowerCase();
-                let mimeType = "image/jpeg";
-                if (ext === ".png") mimeType = "image/png";
-                else if (ext === ".webp") mimeType = "image/webp";
-                else if (ext === ".gif") mimeType = "image/gif";
-                else if (ext === ".emf" || ext === ".wmf" || ext === ".svg") continue; // 非対応形式はスキップ
 
                 dataParts.push({
                     inlineData: {
@@ -2762,7 +2836,7 @@ async function pptxToText(pptxPath, contextInstruction = "", aiProvider = "gemin
 
         console.log(`[情報] ${slideEntries.length} スライドを検出`);
 
-        const batchProcessor = aiProvider === 'claude' ? null : new GeminiBatchProcessor();
+        const batchProcessor = aiProvider === 'gemini' ? new GeminiBatchProcessor() : null;
         const progressState = { completed: 0, total: 1, startTime: Date.now() };
 
         const prompt = getPptxPrompt(contextInstruction);
@@ -2781,7 +2855,7 @@ async function pptxToText(pptxPath, contextInstruction = "", aiProvider = "gemin
         const result = results[0];
 
         if (!result.error && result.response?.candidates?.[0]?.content?.parts) {
-            let text = result.response.candidates[0].content.parts.map(p => p.text).join('');
+            let text = responseText(result.response);
             writeTextFileWithContext(normalPath, appendOcrSettingsComment(text, pptxPath, 'pptx', {
                 ...metadataOptions,
                 usage,
@@ -2832,7 +2906,7 @@ async function imageToText(imagePath, contextInstruction = "", aiProvider = "gem
             numPages: 1
         }, contextInstruction, false);
 
-        const batchProcessor = aiProvider === 'claude' ? null : new GeminiBatchProcessor();
+        const batchProcessor = aiProvider === 'gemini' ? new GeminiBatchProcessor() : null;
         const progressState = { completed: 0, total: 1, startTime: Date.now() };
         const persistenceFile = `${imagePath}.batch_state.txt`;
 
@@ -2843,7 +2917,7 @@ async function imageToText(imagePath, contextInstruction = "", aiProvider = "gem
         const result = results[0];
 
         if (!result.error && result.response?.candidates?.[0]?.content?.parts) {
-            let text = result.response.candidates[0].content.parts.map(p => p.text).join('');
+            let text = responseText(result.response);
             writeTextFileWithContext(normalPath, appendOcrSettingsComment(text, imagePath, 'image', {
                 ...metadataOptions,
                 usage,
@@ -2875,6 +2949,8 @@ module.exports = {
     buildNdlocrReferenceParts,
     estimateRequestsPayloadBytes,
     applyOcrBatchTextResult,
+    isOutputLimitStop,
+    findOutputLimitCutPage,
     confirmRepeatedEmptyPdfPages,
     createIndependentRetryBudget,
     extractPagesFromMarkdown,

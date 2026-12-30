@@ -220,6 +220,19 @@ function normalizeOutputFormat(value) {
     return format === 'wav' ? 'wav' : 'm4a';
 }
 
+// 無音の検出は音声だけを見る。-vn が無いと、動画つきのファイル（mp4 など）で映像まで復号して遅くなる。
+function buildSilenceDetectArgs(filePath, thresholdDb, minSilenceSec) {
+    return [
+        '-hide_banner',
+        '-nostdin',
+        '-i', filePath,
+        '-vn',
+        '-af', `silencedetect=noise=${thresholdDb}dB:d=${minSilenceSec}`,
+        '-f', 'null',
+        process.platform === 'win32' ? 'NUL' : '/dev/null',
+    ];
+}
+
 async function prepareAudioForTranscription(filePath, settings: any = {}) {
     if (!settings?.enabled) {
         return { audioPath: filePath, enabled: false, silenceTrimmed: false, cleanup: () => {} };
@@ -237,14 +250,8 @@ async function prepareAudioForTranscription(filePath, settings: any = {}) {
         return { audioPath: filePath, enabled: true, silenceTrimmed: false, cleanup: () => {} };
     }
 
-    const detect = await runProcess(ffmpeg, [
-        '-hide_banner',
-        '-nostdin',
-        '-i', filePath,
-        '-af', `silencedetect=noise=${thresholdDb}dB:d=${minSilenceSec}`,
-        '-f', 'null',
-        process.platform === 'win32' ? 'NUL' : '/dev/null',
-    ]).catch(err => ({ stdout: '', stderr: String(err.message || err) }));
+    const detect = await runProcess(ffmpeg, buildSilenceDetectArgs(filePath, thresholdDb, minSilenceSec))
+        .catch(err => ({ stdout: '', stderr: String(err.message || err) }));
 
     const silences = parseSilences(detect.stderr, originalDurationSec);
     const removedRanges = buildRemovedRanges(silences, originalDurationSec, paddingSec);
@@ -337,6 +344,8 @@ module.exports = {
     getAudioDurationSeconds,
     parseTimestamp,
     formatTimestamp,
-    formatTimestampMilliseconds,
-    mapProcessedTimeToOriginal,
+    // 試験用
+    _internal: {
+        buildSilenceDetectArgs,
+    },
 };

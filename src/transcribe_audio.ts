@@ -8,7 +8,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
-const { loadConfig, getProviderConfig, getProviderModel } = require('./lib/gemini_client');
+const { loadConfig, getProviderConfig, getProviderModel, getApiKeyChain } = require('./lib/gemini_client');
+const { ApiKeyChain, withApiKeyFallback, isDefiniteApiKeyFailure, httpError } = require('./lib/api_keys');
 const {
     parsePositiveInt,
     normalizeTarget,
@@ -25,7 +26,7 @@ const {
     parseTimestamp,
     formatTimestamp,
 } = require('./lib/audio_silence');
-const { resolveFfmpegTools, resolveParakeet } = require('./lib/tool_resolver');
+const { resolveFfmpegTools, resolveParakeet, findInstalledFfprobe } = require('./lib/tool_resolver');
 
 const SUPPORTED_AUDIO_EXTENSIONS = new Set([
     '.mp3',
@@ -145,119 +146,84 @@ function isSupportedAudioPath(filePath: string) {
     return SUPPORTED_AUDIO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
+// 値を取るオプション（--name=値 と --name 値 のどちらでも書ける。名前の - と _ はどちらでもよい）。
+const CLI_VALUE_OPTIONS: Record<string, string> = {
+    'provider': 'provider',
+    'model': 'model',
+    'language': 'language',
+    'target': 'target',
+    'mode': 'mode',
+    'batch-size': 'batchSize',
+    'context-text': 'contextText',
+    'context-file': 'contextFile',
+    'postprocess-ai': 'postprocessAi',
+    'postprocess-model': 'postprocessModel',
+    'parakeet-device': 'parakeetDevice',
+    'parakeet-python': 'parakeetPython',
+    'vad-threshold': 'vadThreshold',
+    'silence-threshold-db': 'silenceThresholdDb',
+    'min-silence-sec': 'minSilenceSec',
+    'silence-padding-sec': 'silencePaddingSec',
+};
+// --name=値 で値を渡し、--name だけなら on になるオプション。
+const CLI_SWITCH_OPTIONS: Record<string, string> = {
+    'diarize': 'diarize',
+    'loudnorm': 'loudnorm',
+};
+// 値を取らないオプション。
+const CLI_FLAG_OPTIONS: Record<string, [string, string | boolean]> = {
+    'auto-rename': ['autoRename', true],
+    'no-auto-rename': ['autoRename', false],
+    'skip-formatted-rename': ['skipFormattedRename', true],
+    'no-skip-formatted-rename': ['skipFormattedRename', false],
+    'trim-silence': ['trimSilence', true],
+    'no-trim-silence': ['trimSilence', false],
+    'no-diarize': ['diarize', 'off'],
+    'help': ['help', true],
+};
+
+function hasCliOption(table: Record<string, any>, name: string) {
+    return Object.prototype.hasOwnProperty.call(table, name);
+}
+
 function parseArgs(argv: string[]) {
     const options: Record<string, string | boolean> = {};
     const files: string[] = [];
 
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
-        const readValue = (prefix: string) => {
-            if (arg.startsWith(`${prefix}=`)) {
-                return arg.slice(prefix.length + 1).trim();
-            }
-            return String(argv[++i] || '').trim();
-        };
-
-        if (arg.startsWith('--provider=')) {
-            options.provider = arg.slice('--provider='.length).trim();
-        } else if (arg === '--provider') {
-            options.provider = readValue('--provider');
-        } else if (arg.startsWith('--model=')) {
-            options.model = arg.slice('--model='.length).trim();
-        } else if (arg === '--model') {
-            options.model = readValue('--model');
-        } else if (arg.startsWith('--language=')) {
-            options.language = arg.slice('--language='.length).trim();
-        } else if (arg === '--language') {
-            options.language = readValue('--language');
-        } else if (arg.startsWith('--target=')) {
-            options.target = arg.slice('--target='.length).trim();
-        } else if (arg === '--target') {
-            options.target = readValue('--target');
-        } else if (arg.startsWith('--mode=')) {
-            options.mode = arg.slice('--mode='.length).trim();
-        } else if (arg === '--mode') {
-            options.mode = readValue('--mode');
-        } else if (arg.startsWith('--batch_size=')) {
-            options.batchSize = arg.slice('--batch_size='.length).trim();
-        } else if (arg === '--batch_size') {
-            options.batchSize = readValue('--batch_size');
-        } else if (arg.startsWith('--batch-size=')) {
-            options.batchSize = arg.slice('--batch-size='.length).trim();
-        } else if (arg === '--batch-size') {
-            options.batchSize = readValue('--batch-size');
-        } else if (arg === '--auto_rename' || arg === '--auto-rename') {
-            options.autoRename = true;
-        } else if (arg === '--no_auto_rename' || arg === '--no-auto-rename') {
-            options.autoRename = false;
-        } else if (arg === '--skip_formatted_rename' || arg === '--skip-formatted-rename') {
-            options.skipFormattedRename = true;
-        } else if (arg === '--no_skip_formatted_rename' || arg === '--no-skip-formatted-rename') {
-            options.skipFormattedRename = false;
-        } else if (arg.startsWith('--context-text=')) {
-            options.contextText = arg.slice('--context-text='.length).trim();
-        } else if (arg === '--context-text') {
-            options.contextText = readValue('--context-text');
-        } else if (arg.startsWith('--context_file=')) {
-            options.contextFile = arg.slice('--context_file='.length).trim();
-        } else if (arg === '--context_file') {
-            options.contextFile = readValue('--context_file');
-        } else if (arg.startsWith('--context-file=')) {
-            options.contextFile = arg.slice('--context-file='.length).trim();
-        } else if (arg === '--context-file') {
-            options.contextFile = readValue('--context-file');
-        } else if (arg.startsWith('--postprocess-ai=')) {
-            options.postprocessAi = arg.slice('--postprocess-ai='.length).trim();
-        } else if (arg === '--postprocess-ai' || arg === '--postprocess_ai') {
-            options.postprocessAi = readValue(arg);
-        } else if (arg.startsWith('--postprocess_ai=')) {
-            options.postprocessAi = arg.slice('--postprocess_ai='.length).trim();
-        } else if (arg.startsWith('--postprocess-model=')) {
-            options.postprocessModel = arg.slice('--postprocess-model='.length).trim();
-        } else if (arg === '--postprocess-model' || arg === '--postprocess_model') {
-            options.postprocessModel = readValue(arg);
-        } else if (arg.startsWith('--postprocess_model=')) {
-            options.postprocessModel = arg.slice('--postprocess_model='.length).trim();
-        } else if (arg.startsWith('--parakeet-device=')) {
-            options.parakeetDevice = arg.slice('--parakeet-device='.length).trim();
-        } else if (arg === '--parakeet-device' || arg === '--parakeet_device') {
-            options.parakeetDevice = readValue(arg);
-        } else if (arg.startsWith('--parakeet-python=')) {
-            options.parakeetPython = arg.slice('--parakeet-python='.length).trim();
-        } else if (arg === '--parakeet-python' || arg === '--parakeet_python') {
-            options.parakeetPython = readValue(arg);
-        } else if (arg.startsWith('--diarize=')) {
-            options.diarize = arg.slice('--diarize='.length).trim();
-        } else if (arg === '--diarize') {
-            options.diarize = 'on';
-        } else if (arg === '--no-diarize' || arg === '--no_diarize') {
-            options.diarize = 'off';
-        } else if (arg.startsWith('--vad-threshold=')) {
-            options.vadThreshold = arg.slice('--vad-threshold='.length).trim();
-        } else if (arg === '--vad-threshold' || arg === '--vad_threshold') {
-            options.vadThreshold = readValue(arg);
-        } else if (arg.startsWith('--loudnorm=')) {
-            options.loudnorm = arg.slice('--loudnorm='.length).trim();
-        } else if (arg === '--trim_silence' || arg === '--trim-silence') {
-            options.trimSilence = true;
-        } else if (arg === '--no_trim_silence' || arg === '--no-trim-silence') {
-            options.trimSilence = false;
-        } else if (arg.startsWith('--silence_threshold_db=')) {
-            options.silenceThresholdDb = arg.slice('--silence_threshold_db='.length).trim();
-        } else if (arg === '--silence_threshold_db' || arg === '--silence-threshold-db') {
-            options.silenceThresholdDb = readValue(arg);
-        } else if (arg.startsWith('--min_silence_sec=')) {
-            options.minSilenceSec = arg.slice('--min_silence_sec='.length).trim();
-        } else if (arg === '--min_silence_sec' || arg === '--min-silence-sec') {
-            options.minSilenceSec = readValue(arg);
-        } else if (arg.startsWith('--silence_padding_sec=')) {
-            options.silencePaddingSec = arg.slice('--silence_padding_sec='.length).trim();
-        } else if (arg === '--silence_padding_sec' || arg === '--silence-padding-sec') {
-            options.silencePaddingSec = readValue(arg);
-        } else if (arg === '--help' || arg === '-h') {
+        if (arg === '-h') {
             options.help = true;
-        } else {
+            continue;
+        }
+        // -- の後ろは、-- で始まる名前でもファイルとして扱う。
+        if (arg === '--') {
+            files.push(...argv.slice(i + 1));
+            break;
+        }
+        if (!arg.startsWith('--')) {
             files.push(arg);
+            continue;
+        }
+
+        const equalsIndex = arg.indexOf('=');
+        const flag = equalsIndex >= 0 ? arg.slice(0, equalsIndex) : arg;
+        const inlineValue = equalsIndex >= 0 ? arg.slice(equalsIndex + 1).trim() : null;
+        const name = flag.slice(2).replace(/_/g, '-');
+
+        if (hasCliOption(CLI_VALUE_OPTIONS, name)) {
+            if (inlineValue === null && i + 1 >= argv.length) {
+                throw new Error(`${flag} の後ろに値がありません。`);
+            }
+            options[CLI_VALUE_OPTIONS[name]] = inlineValue !== null ? inlineValue : String(argv[++i] || '').trim();
+        } else if (hasCliOption(CLI_SWITCH_OPTIONS, name)) {
+            options[CLI_SWITCH_OPTIONS[name]] = inlineValue !== null ? inlineValue : 'on';
+        } else if (hasCliOption(CLI_FLAG_OPTIONS, name) && inlineValue === null) {
+            const [key, value] = CLI_FLAG_OPTIONS[name];
+            options[key] = value;
+        } else {
+            // 綴り違いのオプションを、音声ファイルの名前として扱わない。
+            throw new Error(`不明なオプションです: ${arg}（--help で使えるオプションを表示します）`);
         }
     }
 
@@ -276,7 +242,9 @@ function normalizeProvider(value: any) {
     if (text === 'parakeet' || text === 'parakeet-ja' || text === 'nemo') {
         return 'parakeet';
     }
-    return 'openai';
+    if (text === 'openai') return 'openai';
+    // 知らない名前を黙って OpenAI に替えない（綴り違いで、意図しない送り先へ音声を送らないため）。
+    throw new Error(`未対応の音声認識プロバイダーです: ${text || '(空)'}。--provider（または config.json の transcription.provider）には gemini / openai / parakeet のどれかを指定してください。`);
 }
 
 function normalizeOnOff(value: any, fallback: boolean) {
@@ -389,12 +357,13 @@ function normalizeOptions(cliOptions: Record<string, string | boolean>): Transcr
             autoInstall: parakeetConfig.autoInstall !== false,
             cacheDir: String(parakeetConfig.cacheDir || '').trim(),
         },
-        openaiApiKey: openai.apiKey || process.env.OPENAI_API_KEY,
+        // 予備のキーがあるときは先頭のキー。実際に送るキーは transcriptionApiKeys() が選ぶ。
+        openaiApiKey: getApiKeyChain('openai').current || undefined,
         openaiBaseUrl: openai.baseUrl || 'https://api.openai.com/v1/chat/completions',
         openaiChatModel: postprocessModelProvider === 'openai' && postprocessModel
             ? postprocessModel
             : openai.chatModel || 'gpt-4o',
-        geminiApiKey: gemini.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY,
+        geminiApiKey: getApiKeyChain('gemini').current || undefined,
         geminiChatModel: postprocessModelProvider === 'gemini' && postprocessModel
             ? postprocessModel
             : getProviderModel('gemini', 'chat') || 'gemini-2.5-flash-preview',
@@ -461,6 +430,10 @@ async function fetchWithRetry(label: string, requestFactory: () => Promise<Respo
                 return response;
             }
             const body = await response.text().catch(() => '');
+            // 残高切れなど、待っても戻らない失敗は再試行せずに返す（呼び出し側が予備のキーへ替える）。
+            if (isDefiniteApiKeyFailure({ status: response.status, message: body })) {
+                return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+            }
             console.warn(`[再試行] ${label}: HTTP ${response.status}${body ? ` / ${body.slice(0, 160)}` : ''}`);
         } catch (err: any) {
             lastError = err;
@@ -470,6 +443,15 @@ async function fetchWithRetry(label: string, requestFactory: () => Promise<Respo
         await sleep(1500 * attempt);
     }
     throw new Error(`${label} failed after ${maxRetries} attempts: ${lastError?.message || String(lastError || 'unknown error')}`);
+}
+
+// 送るときに使うキーの並び（予備つき）。設定のキーなら、実行の間は「どこまで替えたか」を覚えている並びを使う。
+// options に設定と違うキーが直接入っているとき（試験など）は、そのキーだけを使う。
+function transcriptionApiKeys(provider: 'openai' | 'gemini', options: TranscriptionOptions) {
+    const optionKey = String((provider === 'openai' ? options.openaiApiKey : options.geminiApiKey) || '').trim();
+    const chain = getApiKeyChain(provider);
+    if (!optionKey || chain.keys.includes(optionKey)) return chain;
+    return new ApiKeyChain(provider, [optionKey]);
 }
 
 function defaultModelForProvider(provider: string) {
@@ -536,25 +518,29 @@ async function requestTextAiJson(prompt: string, options: TranscriptionOptions, 
     const provider = preferredProvider || selectTextAiProvider(options);
     if (provider === 'openai') {
         console.log(`[AI] ${label}: openai / モデル: ${options.openaiChatModel || 'gpt-4o'}`);
-        let response;
-        try {
-            response = await fetchWithRetry(`OpenAI ${label}`, () => fetch(options.openaiBaseUrl || 'https://api.openai.com/v1/chat/completions', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${options.openaiApiKey}`,
-                },
-                body: JSON.stringify({
-                    model: options.openaiChatModel || 'gpt-4o',
-                    messages: [{ role: 'user', content: prompt }],
-                    response_format: { type: 'json_object' },
-                }),
-            }));
-        } catch (err: any) {
-            throw new TextAiRequestError('OpenAI', label, 0, sanitizeTextAiErrorDetail(err?.message || err));
-        }
-        const body = await response.text();
-        if (!response.ok) throw new TextAiRequestError('OpenAI', label, response.status, textAiErrorDetail(body));
+        const requestBody = JSON.stringify({
+            model: options.openaiChatModel || 'gpt-4o',
+            messages: [{ role: 'user', content: prompt }],
+            response_format: { type: 'json_object' },
+        });
+        const body = await withApiKeyFallback(transcriptionApiKeys('openai', options), async (apiKey: string) => {
+            let response;
+            try {
+                response = await fetchWithRetry(`OpenAI ${label}`, () => fetch(options.openaiBaseUrl || 'https://api.openai.com/v1/chat/completions', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${apiKey}`,
+                    },
+                    body: requestBody,
+                }));
+            } catch (err: any) {
+                throw new TextAiRequestError('OpenAI', label, 0, sanitizeTextAiErrorDetail(err?.message || err));
+            }
+            const responseBody = await response.text();
+            if (!response.ok) throw new TextAiRequestError('OpenAI', label, response.status, textAiErrorDetail(responseBody));
+            return responseBody;
+        });
         const json = JSON.parse(body);
         return json?.choices?.[0]?.message?.content || '';
     }
@@ -562,25 +548,30 @@ async function requestTextAiJson(prompt: string, options: TranscriptionOptions, 
     if (provider === 'gemini') {
         const model = options.geminiChatModel || 'gemini-2.5-flash-preview';
         console.log(`[AI] ${label}: gemini / モデル: ${model}`);
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(options.geminiApiKey || '')}`;
-        let response;
-        try {
-            response = await fetchWithRetry(`Gemini ${label}`, () => fetch(endpoint, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    contents: [{ role: 'user', parts: [{ text: prompt }] }],
-                    generationConfig: {
-                        temperature: 0.1,
-                        responseMimeType: 'application/json',
-                    },
-                }),
-            }));
-        } catch (err: any) {
-            throw new TextAiRequestError('Gemini', label, 0, sanitizeTextAiErrorDetail(err?.message || err));
-        }
-        const body = await response.text();
-        if (!response.ok) throw new TextAiRequestError('Gemini', label, response.status, textAiErrorDetail(body));
+        // キーは URL に付けず、ヘッダーで送る（URL はエラーの文やプロキシの記録に残りやすい）。
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+        const requestBody = JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: {
+                temperature: 0.1,
+                responseMimeType: 'application/json',
+            },
+        });
+        const body = await withApiKeyFallback(transcriptionApiKeys('gemini', options), async (apiKey: string) => {
+            let response;
+            try {
+                response = await fetchWithRetry(`Gemini ${label}`, () => fetch(endpoint, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+                    body: requestBody,
+                }));
+            } catch (err: any) {
+                throw new TextAiRequestError('Gemini', label, 0, sanitizeTextAiErrorDetail(err?.message || err));
+            }
+            const responseBody = await response.text();
+            if (!response.ok) throw new TextAiRequestError('Gemini', label, response.status, textAiErrorDetail(responseBody));
+            return responseBody;
+        });
         const json = JSON.parse(body);
         return json?.candidates?.[0]?.content?.parts?.map((part: any) => part.text || '').join('') || '';
     }
@@ -1196,6 +1187,12 @@ async function runParakeet(audioPath: string, options: TranscriptionOptions) {
             throw new Error('Parakeet の出力に items がありません。');
         }
         return parsed;
+    } catch (err: any) {
+        // 準備済みの印がある環境は読み込みの確認を省いているので、壊れていたときの直し方を添える。
+        if (/ModuleNotFoundError|ImportError/.test(String(err?.message || ''))) {
+            throw new Error(`${err.message}\nParakeet 用の Python 環境が壊れているようです。外部ツール保存先の parakeet-venv フォルダを消して実行し直すと、作り直します。`);
+        }
+        throw err;
     } finally {
         runner.cleanup();
     }
@@ -1326,7 +1323,8 @@ function resolveConfiguredFfprobePath() {
         const candidate = path.join(path.dirname(ffmpegPath), process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe');
         if (fs.existsSync(candidate)) return candidate;
     }
-    return 'ffprobe';
+    // PATH か、自動で取った ffmpeg の隣（外部ツール保存先）の ffprobe。無ければ録音日のメタデータを読めない。
+    return findInstalledFfprobe() || 'ffprobe';
 }
 
 function normalizeMetadataDateForFilename(value: any) {
@@ -1776,15 +1774,6 @@ function findExistingTranscriptMarkdown(filePath: string, target = DEFAULT_TARGE
     return null;
 }
 
-function outputPathForAudio(filePath: string, items: TranscriptItem[] = [], overview: Record<string, string> = {}, target = DEFAULT_TARGET, autoRename = true, markdownText = '') {
-    const baseName = autoRename
-        ? buildTranscriptBaseName(filePath, items, overview, target, markdownText)
-        : buildOriginalTranscriptBaseName(filePath, target);
-    if (!autoRename) {
-        return resolveUniqueOutputPath(path.join(path.dirname(filePath), `${baseName}.md`));
-    }
-    return resolveUniqueTranscriptPair(filePath, baseName).markdownPath;
-}
 
 function buildTranscriptOutputPlan(
     filePath: string,
@@ -1887,19 +1876,6 @@ function sanitizeMarkdownCell(value: string) {
         .trim();
 }
 
-function secondsToTimestamp(value: any) {
-    const seconds = Number(value);
-    if (!Number.isFinite(seconds) || seconds < 0) return '';
-
-    const total = Math.floor(seconds);
-    const h = Math.floor(total / 3600);
-    const m = Math.floor((total % 3600) / 60);
-    const s = total % 60;
-    if (h > 0) {
-        return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-    }
-    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
 
 function formatTranscriptTimeMs(value: any) {
     const milliseconds = Math.max(0, Math.round(Number(value) || 0));
@@ -2054,12 +2030,13 @@ function parsePlainTranscript(text: string): TranscriptItem[] {
 
     if (parsed.length > 0) return parsed;
 
+    // 話者の書かれていない文章は、段落ごとに分けるだけにする（話者を交互に割り振って作らない）。
     return cleaned
         .split(/\n{2,}/)
         .map(part => part.trim())
         .filter(Boolean)
-        .map((part, index) => ({
-            speaker: index % 2 === 0 ? '話者1' : '話者2',
+        .map(part => ({
+            speaker: '話者不明',
             time: '',
             text: part.replace(/\s+/g, ' '),
         }));
@@ -3046,8 +3023,10 @@ function isOpenAiDiarizeModel(model: any) {
     return /diarize/i.test(String(model || ''));
 }
 
-async function transcribeWithOpenAI(filePath: string, options: TranscriptionOptions) {
-    if (!options.openaiApiKey) {
+// promptFilePath: 指示文に入れるファイル名の元（無音カットや分割で作った一時ファイルではなく、利用者のファイル）。
+async function transcribeWithOpenAI(filePath: string, options: TranscriptionOptions, promptFilePath = filePath) {
+    const apiKeys = transcriptionApiKeys('openai', options);
+    if (apiKeys.size === 0) {
         throw new Error('OpenAI APIキーがありません。config.json の providers.openai.apiKey または OPENAI_API_KEY を設定してください。');
     }
 
@@ -3074,20 +3053,23 @@ async function transcribeWithOpenAI(filePath: string, options: TranscriptionOpti
         form.append('response_format', 'diarized_json');
         form.append('chunking_strategy', 'auto');
     } else {
-        form.append('prompt', buildTranscriptPrompt(path.basename(filePath), options.language, options.target, options.contextText));
+        form.append('prompt', buildTranscriptPrompt(path.basename(promptFilePath), options.language, options.target, options.contextText));
         form.append('response_format', 'json');
     }
 
-    const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${options.openaiApiKey}` },
-        body: form as any,
-    });
+    const body = await withApiKeyFallback(apiKeys, async (apiKey: string) => {
+        const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${apiKey}` },
+            body: form as any,
+        });
 
-    const body = await response.text();
-    if (!response.ok) {
-        throw new Error(`OpenAI transcription failed: ${response.status} ${body}`);
-    }
+        const responseBody = await response.text();
+        if (!response.ok) {
+            throw httpError(`OpenAI transcription failed: ${response.status} ${responseBody}`, response.status);
+        }
+        return responseBody;
+    });
 
     const parsed = JSON.parse(body);
     const items = normalizeTranscriptItems(parsed);
@@ -3098,10 +3080,11 @@ async function transcribeWithOpenAI(filePath: string, options: TranscriptionOpti
 async function uploadGeminiFile(filePath: string, apiKey: string) {
     const mimeType = getMimeType(filePath);
     const fileSize = fs.statSync(filePath).size;
-    const startResponse = await fetchWithRetry('Gemini file upload start', () => fetch(`https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`, {
+    const startResponse = await fetchWithRetry('Gemini file upload start', () => fetch('https://generativelanguage.googleapis.com/upload/v1beta/files', {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
             'X-Goog-Upload-Protocol': 'resumable',
             'X-Goog-Upload-Command': 'start',
             'X-Goog-Upload-Header-Content-Length': String(fileSize),
@@ -3112,7 +3095,7 @@ async function uploadGeminiFile(filePath: string, apiKey: string) {
 
     const startBody = await startResponse.text();
     if (!startResponse.ok) {
-        throw new Error(`Gemini file upload start failed: ${startResponse.status} ${startBody}`);
+        throw httpError(`Gemini file upload start failed: ${startResponse.status} ${startBody}`, startResponse.status);
     }
 
     const uploadUrl = startResponse.headers.get('x-goog-upload-url');
@@ -3132,7 +3115,7 @@ async function uploadGeminiFile(filePath: string, apiKey: string) {
 
     const uploadBody = await uploadResponse.text();
     if (!uploadResponse.ok) {
-        throw new Error(`Gemini file upload failed: ${uploadResponse.status} ${uploadBody}`);
+        throw httpError(`Gemini file upload failed: ${uploadResponse.status} ${uploadBody}`, uploadResponse.status);
     }
 
     const parsed = JSON.parse(uploadBody);
@@ -3198,8 +3181,10 @@ function geminiInteractionAudioInput(audioPart: Record<string, any>) {
 }
 
 function buildGeminiTranscribeRequest(audioPart: Record<string, any>, options: TranscriptionOptions) {
+    // --language（設定の transcription.language）を渡す。auto のときは言語を指定しない。
+    const languageCodes = geminiTranscriptionLanguageCodes(options.language || 'ja');
     const transcriptionConfig: Record<string, any> = {
-        language_codes: ['ja-JP'],
+        ...(languageCodes.length > 0 ? { language_codes: languageCodes } : {}),
         mode: {
             type: 'verbatim',
             diarization_mode: 'speaker',
@@ -3433,58 +3418,64 @@ function parseGeminiTranscribeResponse(response: any) {
     };
 }
 
-async function transcribeWithGemini(filePath: string, options: TranscriptionOptions) {
-    if (!options.geminiApiKey) {
+async function transcribeWithGemini(filePath: string, options: TranscriptionOptions, promptFilePath = filePath) {
+    const apiKeys = transcriptionApiKeys('gemini', options);
+    if (apiKeys.size === 0) {
         throw new Error('Gemini APIキーがありません。config.json の providers.gemini.apiKey または GEMINI_API_KEY を設定してください。');
     }
 
     const model = options.model || DEFAULT_GEMINI_MODEL;
-    const audioPart = await buildGeminiAudioPart(filePath, options.geminiApiKey);
     const dedicatedTranscription = isGeminiTranscribeModel(model);
+    // キーは URL に付けず、ヘッダーで送る（URL はエラーの文やプロキシの記録に残りやすい）。
     const endpoint = dedicatedTranscription
         ? 'https://generativelanguage.googleapis.com/v1beta/interactions'
-        : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(options.geminiApiKey)}`;
-    const request = dedicatedTranscription
-        ? buildGeminiTranscribeRequest(audioPart, options)
-        : {
-            contents: [
-                {
-                    role: 'user',
-                    parts: [
-                        { text: buildTranscriptPrompt(path.basename(filePath), options.language, options.target, options.contextText) },
-                        audioPart,
-                    ],
-                },
-            ],
-            generationConfig: {
-                temperature: 0.1,
-                responseMimeType: 'application/json',
-            },
-        };
-
+        : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     const maxAttempts = dedicatedTranscription ? GEMINI_TRANSCRIBE_REGRESSION_ATTEMPTS : 1;
-    let parsed: any;
-    let result: any;
-    for (let attempt = 1; ; attempt++) {
-        const response = await fetchWithRetry('Gemini transcription request', () => fetch(endpoint, {
-            method: 'POST',
-            headers: dedicatedTranscription
-                ? { 'Content-Type': 'application/json', 'x-goog-api-key': options.geminiApiKey || '' }
-                : { 'Content-Type': 'application/json' },
-            body: JSON.stringify(request),
-        }));
 
-        const body = await response.text();
-        if (!response.ok) {
-            throw new Error(`Gemini transcription failed: ${response.status} ${body}`);
+    // Files API に上げた音声はキーの持ち主のものなので、予備のキーへ替えるときは音声の用意からやり直す。
+    const { parsed, result } = await withApiKeyFallback(apiKeys, async (apiKey: string) => {
+        const audioPart = await buildGeminiAudioPart(filePath, apiKey);
+        const request = dedicatedTranscription
+            ? buildGeminiTranscribeRequest(audioPart, options)
+            : {
+                contents: [
+                    {
+                        role: 'user',
+                        parts: [
+                            { text: buildTranscriptPrompt(path.basename(promptFilePath), options.language, options.target, options.contextText) },
+                            audioPart,
+                        ],
+                    },
+                ],
+                generationConfig: {
+                    temperature: 0.1,
+                    responseMimeType: 'application/json',
+                },
+            };
+        const requestBody = JSON.stringify(request);
+
+        let parsed: any;
+        let result: any;
+        for (let attempt = 1; ; attempt++) {
+            const response = await fetchWithRetry('Gemini transcription request', () => fetch(endpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+                body: requestBody,
+            }));
+
+            const body = await response.text();
+            if (!response.ok) {
+                throw httpError(`Gemini transcription failed: ${response.status} ${body}`, response.status);
+            }
+
+            parsed = JSON.parse(body);
+            if (!dedicatedTranscription) break;
+            result = parseGeminiTranscribeResponse(parsed);
+            if (result.timestampRegressionMs <= GEMINI_TRANSCRIBE_MAX_TIMESTAMP_REGRESSION_MS || attempt >= maxAttempts) break;
+            console.warn(`[Gemini Transcribe] 応答の時刻が ${(result.timestampRegressionMs / 1000).toFixed(3)} 秒巻き戻っています。同じ音声を再送信します (${attempt + 1}/${maxAttempts})`);
         }
-
-        parsed = JSON.parse(body);
-        if (!dedicatedTranscription) break;
-        result = parseGeminiTranscribeResponse(parsed);
-        if (result.timestampRegressionMs <= GEMINI_TRANSCRIBE_MAX_TIMESTAMP_REGRESSION_MS || attempt >= maxAttempts) break;
-        console.warn(`[Gemini Transcribe] 応答の時刻が ${(result.timestampRegressionMs / 1000).toFixed(3)} 秒巻き戻っています。同じ音声を再送信します (${attempt + 1}/${maxAttempts})`);
-    }
+        return { parsed, result };
+    });
 
     if (dedicatedTranscription) {
         if (result.wordInfoCount === 0) {
@@ -3517,7 +3508,7 @@ async function transcribeWithGemini(filePath: string, options: TranscriptionOpti
     };
 }
 
-async function transcribeWithParakeet(filePath: string, options: TranscriptionOptions, preprocess: Record<string, any>) {
+async function transcribeWithParakeet(filePath: string, options: TranscriptionOptions, preprocess: Record<string, any>, promptFilePath = filePath) {
     const prepared = await createParakeetAudio(filePath, options);
     try {
         const diarizeLabel = options.parakeet?.diarization === false ? 'off' : (options.parakeet?.diarizationModel || DEFAULT_PARAKEET_DIARIZATION_MODEL);
@@ -3528,15 +3519,15 @@ async function transcribeWithParakeet(filePath: string, options: TranscriptionOp
         if (rawItems.length === 0) {
             return { items: [], overview: {} };
         }
-        return await postprocessTranscriptWithAi(filePath, rawItems, options);
+        return await postprocessTranscriptWithAi(promptFilePath, rawItems, options);
     } finally {
         prepared.cleanup();
     }
 }
 
-async function transcribeAudio(filePath: string, options: TranscriptionOptions) {
-    if (options.provider === 'gemini') return transcribeWithGemini(filePath, options);
-    if (options.provider === 'openai') return transcribeWithOpenAI(filePath, options);
+async function transcribeAudio(filePath: string, options: TranscriptionOptions, promptFilePath = filePath) {
+    if (options.provider === 'gemini') return transcribeWithGemini(filePath, options, promptFilePath);
+    if (options.provider === 'openai') return transcribeWithOpenAI(filePath, options, promptFilePath);
     throw new Error(`未対応の音声認識プロバイダーです: ${options.provider}`);
 }
 
@@ -3550,8 +3541,10 @@ function namespaceGeminiChunkSpeakers(items: TranscriptItem[] = [], chunkNumber:
 
 async function transcribePreparedAudio(preprocess: Record<string, any>, options: TranscriptionOptions) {
     const sourceAudioPath = preprocess.audioPath;
+    // AI への指示文に入れるファイル名は利用者のファイルの名前にする（無音カットで作った一時ファイルの名前を渡さない）。
+    const promptFilePath = String(preprocess.sourcePath || '').trim() || sourceAudioPath;
     if (options.provider === 'parakeet') {
-        return transcribeWithParakeet(sourceAudioPath, options, preprocess);
+        return transcribeWithParakeet(sourceAudioPath, options, preprocess, promptFilePath);
     }
 
     const dedicatedGeminiTranscription = options.provider === 'gemini' && isGeminiTranscribeModel(options.model);
@@ -3564,8 +3557,8 @@ async function transcribePreparedAudio(preprocess: Record<string, any>, options:
     }
     try {
         if (options.provider !== 'gemini' || (!dedicatedGeminiTranscription && fs.statSync(audioPath).size <= GEMINI_INLINE_MAX_AUDIO_BYTES)) {
-            const result = await transcribeAudio(audioPath, options);
-            return await postprocessTranscriptWithAi(sourceAudioPath, result.items, options, result.overview || {});
+            const result = await transcribeAudio(audioPath, options, promptFilePath);
+            return await postprocessTranscriptWithAi(promptFilePath, result.items, options, result.overview || {});
         }
 
         const maxDurationSec = dedicatedGeminiTranscription
@@ -3579,9 +3572,9 @@ async function transcribePreparedAudio(preprocess: Record<string, any>, options:
             paddingSec: dedicatedGeminiTranscription ? GEMINI_TRANSCRIBE_CHUNK_PADDING_SEC : 0,
         });
         if (chunkSet.chunks.length <= 1 && chunkSet.chunks[0]?.audioPath === audioPath) {
-            const result = await transcribeAudio(audioPath, options);
+            const result = await transcribeAudio(audioPath, options, promptFilePath);
             return dedicatedGeminiTranscription
-                ? await postprocessTranscriptWithAi(sourceAudioPath, result.items, options, result.overview || {})
+                ? await postprocessTranscriptWithAi(promptFilePath, result.items, options, result.overview || {})
                 : result;
         }
 
@@ -3610,7 +3603,7 @@ async function transcribePreparedAudio(preprocess: Record<string, any>, options:
                 const contentStartSec = Number(chunk.contentStartSec ?? chunk.startSec);
                 const contentEndSec = Number(chunk.contentEndSec ?? chunkEndSec);
                 console.log(`[情報] 音声チャンク ${i + 1}/${chunkSet.chunks.length}: 入力 ${formatTimestamp(chunk.startSec, true)}-${formatTimestamp(chunkEndSec, true)} / 採用(目安) ${formatTimestamp(contentStartSec, true)}-${formatTimestamp(contentEndSec, true)} (${(chunk.bytes / 1024 / 1024).toFixed(2)}MB)`);
-                const result = await transcribeAudio(chunk.audioPath, options);
+                const result = await transcribeAudio(chunk.audioPath, options, promptFilePath);
                 if (dedicatedGeminiTranscription) {
                     chunkResults.push({ chunk, items: result.items });
                 } else {
@@ -3638,7 +3631,7 @@ async function transcribePreparedAudio(preprocess: Record<string, any>, options:
         }
 
         const rawResult = { items: allItems, overview };
-        return await postprocessTranscriptWithAi(sourceAudioPath, rawResult.items, options, rawResult.overview);
+        return await postprocessTranscriptWithAi(promptFilePath, rawResult.items, options, rawResult.overview);
     } finally {
         preparedInput.cleanup?.();
     }
@@ -3695,6 +3688,7 @@ async function processAudioFile(inputPath: string, options: TranscriptionOptions
 
     console.log(`[開始] ${path.basename(filePath)} を音声認識します`);
     const preprocess = await prepareAudioForTranscription(filePath, options.silenceTrim);
+    preprocess.sourcePath = filePath;
     if (preprocess.silenceTrimmed) {
         console.log(`[無音カット] ${preprocess.removedRanges.length} 箇所 / ${preprocess.removedDurationSec.toFixed(2)} 秒を削除しました`);
     } else if (options.silenceTrim?.enabled) {
@@ -3865,7 +3859,6 @@ module.exports = {
     parseTranscriptionSettingsComment,
     assessExistingTranscriptForReuse,
     writeTranscriptMarkdown,
-    outputPathForAudio,
     buildTranscriptOutputPlan,
     findExistingTranscriptMarkdown,
     parseTranscriptMarkdown,

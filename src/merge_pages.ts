@@ -17,11 +17,43 @@
  * - ディレクトリ指定時は `_merged.md` を再処理しません。
  *
  * 使い方:
- *   node src/merge_pages.js <Markdownファイルパス または ディレクトリパス>
+ *   node dist/src/merge_pages.js <Markdownファイルパス または ディレクトリパス>
  */
 const fs = require('fs');
 const path = require('path');
 const { normalizeLegacyPageMarkers } = require('./lib/page_markers');
+
+/**
+ * 本文からページ区切りマーカーを取り除き、頁の継ぎ目を整える。
+ *
+ * マーカーは必ず1行に収まるので、行をまたいでは探さない。以前は `[\s\S]*?` で探していたため、
+ * 印字頁の付かない `### -- End --` に当たると次の End マーカーまで（＝次の頁を丸ごと）消していた。
+ */
+function mergePageMarkers(content) {
+    // 1. 頁の継ぎ目: ### -- End ... -- (改行/空白) ### -- Begin Page N ... --
+    const boundaryPattern = /\s*(### -- End\b[^\n]*?--)\s*(### -- Begin Page \d+[^\n]*?--)\s*/g;
+
+    content = content.replace(boundaryPattern, (match, endMarker, beginMarker) => {
+        if (endMarker.includes("(Continuation)") || beginMarker.includes("(Continuation)")) {
+            // Continuationがある場合は、マーカーとその前後の空白を全て削除（段落結合）
+            return "";
+        } else {
+            // Continuationがない場合は、マーカーを削除し、空行（段落区切り）を入れる
+            return "\n\n";
+        }
+    });
+
+    // 2. 残った単独のマーカー（ファイルの先頭や末尾など）を削除
+    content = content.replace(/### -- Begin Page \d+[^\n]*?--\s*/g, '');
+    content = content.replace(/\s*### -- End\b[^\n]*?--/g, '');
+
+    // 3. 旧形式のマーカー処理
+    content = content.replace(/\s*^=-- Page .*?\(Continuation\).*?--=\s*/gm, '');
+    content = content.replace(/^=-- Page .*?--=\s*\n?/gm, '');
+
+    // 3つ以上の連続する改行を2つ（1つの空行）に置換して整える
+    return content.replace(/\n{3,}/g, '\n\n');
+}
 
 /**
  * OCRで出力されたMarkdownファイルからページ区切りマーカーを処理（結合・削除）し、
@@ -30,6 +62,7 @@ const { normalizeLegacyPageMarkers } = require('./lib/page_markers');
 function mergeOcrPages(filePath) {
     if (!fs.existsSync(filePath)) {
         console.error(`[エラー] ファイルが見つかりません: ${filePath}`);
+        process.exitCode = 1;
         return;
     }
 
@@ -96,30 +129,7 @@ function mergeOcrPages(filePath) {
             }
         }
 
-        // 1. 新しいページ区切り形式の処理
-        // パターン: ### -- End ... -- (改行/空白) ### -- Begin Page ... --
-        const boundaryPattern = /\s*(### -- End [\s\S]*? --)\s*(### -- Begin Page [\s\S]*? --)\s*/g;
-
-        content = content.replace(boundaryPattern, (match, endMarker, beginMarker) => {
-            if (endMarker.includes("(Continuation)") || beginMarker.includes("(Continuation)")) {
-                // Continuationがある場合は、マーカーとその前後の空白を全て削除（段落結合）
-                return "";
-            } else {
-                // Continuationがない場合は、マーカーを削除し、空行（段落区切り）を入れる
-                return "\n\n";
-            }
-        });
-
-        // 2. 残った単独のマーカー（ファイルの先頭や末尾など）を削除
-        content = content.replace(/### -- Begin Page [\s\S]*? --\s*/g, '');
-        content = content.replace(/\s*### -- End [\s\S]*? --/g, '');
-
-        // 3. 旧形式のマーカー処理
-        content = content.replace(/\s*^=-- Page .*?\(Continuation\).*?--=\s*/gm, '');
-        content = content.replace(/^=-- Page .*?--=\s*\n?/gm, '');
-
-        // 3つ以上の連続する改行を2つ（1つの空行）に置換して整える
-        content = content.replace(/\n{3,}/g, '\n\n');
+        content = mergePageMarkers(content);
 
         // 出力ファイル名
         let outputPath;
@@ -146,6 +156,7 @@ function mergeOcrPages(filePath) {
 
     } catch (err) {
         console.error(`[エラー] ${filePath} の処理に失敗しました: ${err}`);
+        process.exitCode = 1;
     }
 }
 
@@ -163,6 +174,7 @@ function main() {
         const inputPath = path.resolve(arg);
         if (!fs.existsSync(inputPath)) {
             console.error(`[エラー] パスが見つかりません: ${inputPath}`);
+            process.exitCode = 1;
             continue;
         }
 
@@ -188,7 +200,7 @@ function main() {
             mergeOcrPages(inputPath);
         }
     }
-    console.log("\nすべての処理が完了しました。");
+    console.log(process.exitCode ? "\n処理が終わりました（失敗があります）。" : "\nすべての処理が完了しました。");
 }
 
 if (require.main === module) {
@@ -197,5 +209,6 @@ if (require.main === module) {
 
 module.exports = {
     mergeOcrPages,
+    mergePageMarkers,
     main
 };

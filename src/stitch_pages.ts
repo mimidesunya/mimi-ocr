@@ -612,7 +612,14 @@ async function stitchPdf(inputPath: string, options: StitchOptions) {
         const pdfResult = await imagesToPdf(outputDeskewed.images, renderDpi, options.pdfImageFormat, options.jpegQuality);
         fs.writeFileSync(outputPath, pdfResult.bytes);
 
-        const reportPath = outputPath.replace(/\.pdf$/i, '_stitch_report.json');
+        // --output に .pdf が付いていないと、置き換えが空振りしてレポートが PDF を上書きする。
+        const reportPath = /\.pdf$/i.test(outputPath)
+            ? outputPath.replace(/\.pdf$/i, '_stitch_report.json')
+            : `${outputPath}_stitch_report.json`;
+        // 中間画像のパスは作業フォルダからの相対で残す（作業フォルダは消すので、絶対パスを残しても開けない）。
+        const reportValue = (_key, value) => (
+            typeof value === 'string' && value.startsWith(workDir + path.sep) ? path.relative(workDir, value) : value
+        );
         fs.writeFileSync(reportPath, JSON.stringify({
             ok: true,
             backend: 'phase-correlation',
@@ -643,7 +650,8 @@ async function stitchPdf(inputPath: string, options: StitchOptions) {
                 output: outputDeskewed.pages,
             },
             pages,
-        }, null, 2), 'utf-8');
+            ...(options.keepTemp ? { workDir } : {}),
+        }, reportValue, 2), 'utf-8');
 
         console.log(`[成功] ${outputPath} に保存しました (${stitchedImages.length} ページ)`);
         console.log(`[成功] ${reportPath} にレポートを保存しました`);

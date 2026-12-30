@@ -2,15 +2,10 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { extractPdfToImages } = require('./pdf_to_image');
-const { getProviderConfig } = require('./gemini_client');
-
-function formatTime(ms) {
-    if (isNaN(ms) || ms < 0) return "00:00:00";
-    const s = Math.floor(ms / 1000);
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    return [h, m, s % 60].map(v => String(v).padStart(2, '0')).join(':');
-}
+const { getProviderConfig, getApiKeyChain } = require('./gemini_client');
+const { withApiKeyFallback, httpError } = require('./api_keys');
+const { fingerprintRequests, storedBatchMatches } = require('./batch_state');
+const { formatTime } = require('./format_time');
 
 function getOpenAIConfig() {
     return getProviderConfig('openai');
@@ -30,17 +25,26 @@ function toGeminiUsage(usage) {
     };
 }
 
+// OpenAI の応答（choices[0]）を Gemini 形式の candidate にする。
+// 出力の上限で切れた応答（finish_reason: length）は、Gemini と同じ MAX_TOKENS で伝える。
+function toGeminiCandidate(choice) {
+    return {
+        content: { parts: [{ text: choice?.message?.content || '' }] },
+        finishReason: choice?.finish_reason === 'length' ? 'MAX_TOKENS' : 'STOP'
+    };
+}
+
 class OpenAIClient {
-    apiKey;
+    keys;
     baseUrl;
     model;
     timeoutMs;
     maxRetries;
 
     constructor() {
-        const config = getOpenAIConfig();
-        if (!config || !config.apiKey) throw new Error("OpenAI API Key not found in config.json");
-        this.apiKey = config.apiKey;
+        const config = getOpenAIConfig() || {};
+        this.keys = getApiKeyChain('openai');
+        if (this.keys.size === 0) throw new Error("OpenAI の API キーがありません。config.json の providers.openai.apiKey か OPENAI_API_KEY を設定してください。");
         this.baseUrl = config.baseUrl || "https://api.openai.com/v1/chat/completions";
         this.model = config.chatModel || "gpt-4o";
         this.timeoutMs = config.timeoutMs || 300000;
@@ -96,32 +100,36 @@ class OpenAIClient {
         const content = await this._convertPartsToOpenAI(parts);
         let lastError = null;
 
+        const body = JSON.stringify({
+            model: this.model,
+            max_completion_tokens: maxTokens,
+            messages: [{ role: "user", content }]
+        });
+
         for (let attempt = 0; attempt < this.maxRetries; attempt++) {
             try {
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
-                try {
-                    const response = await fetch(this.baseUrl, {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'Authorization': `Bearer ${this.apiKey}`
-                        },
-                        signal: controller.signal,
-                        body: JSON.stringify({
-                            model: this.model,
-                            max_completion_tokens: maxTokens,
-                            messages: [{ role: "user", content }]
-                        })
-                    });
-                    if (!response.ok) {
-                        const errText = await response.text();
-                        throw new Error(`OpenAI API error ${response.status}: ${errText}`);
+                return await withApiKeyFallback(this.keys, async (apiKey) => {
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
+                    try {
+                        const response = await fetch(this.baseUrl, {
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'Authorization': `Bearer ${apiKey}`
+                            },
+                            signal: controller.signal,
+                            body
+                        });
+                        if (!response.ok) {
+                            const errText = await response.text();
+                            throw httpError(`OpenAI API error ${response.status}: ${errText}`, response.status);
+                        }
+                        return await response.json();
+                    } finally {
+                        clearTimeout(timeoutId);
                     }
-                    return await response.json();
-                } finally {
-                    clearTimeout(timeoutId);
-                }
+                });
             } catch (err) {
                 lastError = err;
                 if (attempt < this.maxRetries - 1) {
@@ -140,14 +148,14 @@ class OpenAIClient {
  */
 class OpenAIOcrProcessor {
     client;
-    apiKey;
+    keys;
     apiBaseUrl;
     model;
 
     constructor() {
         this.client = new OpenAIClient();
-        const config = getOpenAIConfig();
-        this.apiKey = config.apiKey;
+        const config = getOpenAIConfig() || {};
+        this.keys = this.client.keys;
         // baseUrl から /chat/completions を除いた API ベースURL を導出
         const configBaseUrl = config.baseUrl || "https://api.openai.com/v1/chat/completions";
         this.apiBaseUrl = configBaseUrl.replace(/\/chat\/completions\/?$/, '');
@@ -175,16 +183,11 @@ class OpenAIOcrProcessor {
                 try {
                     const parts = req.contents[0].parts;
                     const response = await this.client.sendMessage(parts);
-                    const text = response.choices?.[0]?.message?.content || '';
 
                     // OpenAI レスポンスを Gemini 形式に変換
                     results[idx] = {
                         response: {
-                            candidates: [{
-                                content: {
-                                    parts: [{ text }]
-                                }
-                            }],
+                            candidates: [toGeminiCandidate(response.choices?.[0])],
                             usageMetadata: toGeminiUsage(response.usage)
                         }
                     };
@@ -223,19 +226,30 @@ class OpenAIOcrProcessor {
      */
     async runFileBatch(requests, progressState, persistencePath = null) {
         let batchId;
+        // バッチを作ったキー。監視と結果の取得は、途中でキーが替わってもこのキーで行う。
+        let batchApiKey = this.keys.current;
+        const requestFingerprint = fingerprintRequests(requests);
 
         // 1) 保存済みジョブから再開を試みる
         if (persistencePath && fs.existsSync(persistencePath)) {
             try {
                 const stored = JSON.parse(fs.readFileSync(persistencePath, 'utf8'));
-                if (stored && stored.batchId) {
-                    const batch = await this._getBatchStatus(stored.batchId);
+                if (stored && stored.batchId && !storedBatchMatches(stored, { model: this.model, requestCount: requests.length, requestFingerprint })) {
+                    // 頁の範囲・まとめる頁数・モデルを変えて再実行すると、前のジョブの結果は今のリクエストと
+                    // 番号がずれる。そのまま当てはめると、別の頁の本文が入る。
+                    console.log(`[OpenAI バッチ] 保存済みジョブは今回のリクエストと内容が違うので使いません。新規作成します。`);
+                } else if (stored && stored.batchId) {
+                    const found = await this._findStoredBatch(stored.batchId);
+                    const batch = found.batch;
                     const terminalStates = new Set(['failed', 'expired', 'cancelled']);
-                    if (!terminalStates.has(batch.status) || batch.status === 'completed') {
+                    // 完了したのに出力ファイルが無いバッチ（全件が失敗）は、再開しても結果を取れない。
+                    const deadCompleted = batch.status === 'completed' && !batch.output_file_id;
+                    if (!terminalStates.has(batch.status) && !deadCompleted) {
                         console.log(`[OpenAI バッチ] 保存済みジョブを再開: ${stored.batchId} (Status: ${batch.status})`);
                         batchId = stored.batchId;
+                        batchApiKey = found.apiKey;
                     } else {
-                        console.log(`[OpenAI バッチ] 保存済みジョブは終端状態: ${batch.status}。新規作成します。`);
+                        console.log(`[OpenAI バッチ] 保存済みジョブは終端状態: ${batch.status}${deadCompleted ? '（出力なし）' : ''}。新規作成します。`);
                     }
                 }
             } catch (e) {
@@ -256,14 +270,16 @@ class OpenAIOcrProcessor {
                 const fileSize = fs.statSync(tempFilePath).size;
                 console.log(`[OpenAI バッチ] JSONLファイル作成完了: ${(fileSize / 1024 / 1024).toFixed(2)} MB`);
 
-                // ファイルアップロード
+                // ファイルアップロードとバッチ作成。アップロードしたファイルはキーの持ち主のものなので、
+                // キーを替えるときはアップロードからやり直す。
                 console.log(`[OpenAI バッチ] ファイルアップロード中...`);
-                const fileObj = await this._uploadFile(tempFilePath);
-                console.log(`[OpenAI バッチ] アップロード完了: ${fileObj.id}`);
-
-                // バッチ作成
-                const batch = await this._createBatch(fileObj.id);
-                batchId = batch.id;
+                const created = await withApiKeyFallback(this.keys, async (apiKey) => {
+                    const fileObj = await this._uploadFile(tempFilePath, apiKey);
+                    console.log(`[OpenAI バッチ] アップロード完了: ${fileObj.id}`);
+                    return { apiKey, batch: await this._createBatch(fileObj.id, apiKey) };
+                });
+                batchId = created.batch.id;
+                batchApiKey = created.apiKey;
                 console.log(`[OpenAI バッチ] バッチ作成完了: ${batchId}`);
 
                 // 永続化
@@ -272,6 +288,7 @@ class OpenAIOcrProcessor {
                         batchId,
                         model: this.model,
                         requestCount: requests.length,
+                        requestFingerprint,
                         createdAt: new Date().toISOString()
                     }, null, 2));
                 }
@@ -286,14 +303,39 @@ class OpenAIOcrProcessor {
         }
 
         // 3) バッチ完了を待機して結果取得
-        const results = await this._waitForCompletion(batchId, progressState, requests.length);
-
-        // 4) 成功時は永続化ファイルを削除
-        if (persistencePath && fs.existsSync(persistencePath)) {
-            try { fs.unlinkSync(persistencePath); } catch (_) { }
+        const removePersistence = () => {
+            if (persistencePath && fs.existsSync(persistencePath)) {
+                try { fs.unlinkSync(persistencePath); } catch (_) { }
+            }
+        };
+        let results;
+        try {
+            results = await this._waitForCompletion(batchId, progressState, requests.length, batchApiKey);
+        } catch (e) {
+            // 終わってしまったバッチ（失敗・期限切れ・出力なし）は再開できないので、再開用ファイルを残さない。
+            // 残すと、次の実行も同じ死んだバッチを待ちに行く。待機の打ち切りや通信の失敗では残す。
+            if (e && e.batchTerminal) removePersistence();
+            throw e;
         }
 
+        // 4) 成功時は永続化ファイルを削除
+        removePersistence();
+
         return results;
+    }
+
+    // 保存済みのバッチを、作ったキーで取り直す。予備へ替わった後に作ったバッチは
+    // 先頭のキーでは見えないので、持っているキーを順に試す。
+    async _findStoredBatch(batchId) {
+        let lastError = null;
+        for (const apiKey of this.keys.keys) {
+            try {
+                return { apiKey, batch: await this._getBatchStatus(batchId, apiKey) };
+            } catch (e) {
+                lastError = e;
+            }
+        }
+        throw lastError || new Error('OpenAI の API キーがありません');
     }
 
     /**
@@ -340,7 +382,7 @@ class OpenAIOcrProcessor {
     /**
      * Files API で JSONL ファイルをアップロード
      */
-    async _uploadFile(filePath) {
+    async _uploadFile(filePath, apiKey) {
         const fileContent = fs.readFileSync(filePath);
         const blob = new Blob([fileContent], { type: 'application/jsonl' });
         const formData = new FormData();
@@ -350,14 +392,14 @@ class OpenAIOcrProcessor {
         const response = await fetch(`${this.apiBaseUrl}/files`, {
             method: 'POST',
             headers: {
-                'Authorization': `Bearer ${this.apiKey}`
+                'Authorization': `Bearer ${apiKey}`
             },
             body: formData
         });
 
         if (!response.ok) {
             const errText = await response.text();
-            throw new Error(`ファイルアップロード失敗: ${response.status} ${errText}`);
+            throw httpError(`ファイルアップロード失敗: ${response.status} ${errText}`, response.status);
         }
         return await response.json();
     }
@@ -365,12 +407,12 @@ class OpenAIOcrProcessor {
     /**
      * Batches API でバッチジョブを作成
      */
-    async _createBatch(inputFileId) {
+    async _createBatch(inputFileId, apiKey) {
         const response = await fetch(`${this.apiBaseUrl}/batches`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Bearer ${this.apiKey}`
+                'Authorization': `Bearer ${apiKey}`
             },
             body: JSON.stringify({
                 input_file_id: inputFileId,
@@ -381,7 +423,7 @@ class OpenAIOcrProcessor {
 
         if (!response.ok) {
             const errText = await response.text();
-            throw new Error(`バッチ作成失敗: ${response.status} ${errText}`);
+            throw httpError(`バッチ作成失敗: ${response.status} ${errText}`, response.status);
         }
         return await response.json();
     }
@@ -389,16 +431,16 @@ class OpenAIOcrProcessor {
     /**
      * バッチステータスを取得
      */
-    async _getBatchStatus(batchId) {
+    async _getBatchStatus(batchId, apiKey) {
         const response = await fetch(`${this.apiBaseUrl}/batches/${batchId}`, {
             headers: {
-                'Authorization': `Bearer ${this.apiKey}`
+                'Authorization': `Bearer ${apiKey}`
             }
         });
 
         if (!response.ok) {
             const errText = await response.text();
-            throw new Error(`バッチステータス取得失敗: ${response.status} ${errText}`);
+            throw httpError(`バッチステータス取得失敗: ${response.status} ${errText}`, response.status);
         }
         return await response.json();
     }
@@ -406,16 +448,16 @@ class OpenAIOcrProcessor {
     /**
      * 出力ファイルの内容をダウンロード
      */
-    async _downloadFileContent(fileId) {
+    async _downloadFileContent(fileId, apiKey) {
         const response = await fetch(`${this.apiBaseUrl}/files/${fileId}/content`, {
             headers: {
-                'Authorization': `Bearer ${this.apiKey}`
+                'Authorization': `Bearer ${apiKey}`
             }
         });
 
         if (!response.ok) {
             const errText = await response.text();
-            throw new Error(`ファイルダウンロード失敗: ${response.status} ${errText}`);
+            throw httpError(`ファイルダウンロード失敗: ${response.status} ${errText}`, response.status);
         }
         return await response.text();
     }
@@ -423,7 +465,9 @@ class OpenAIOcrProcessor {
     /**
      * バッチ完了を待機し、結果を取得して返す
      */
-    async _waitForCompletion(batchId, progressState, requestCount) {
+    async _waitForCompletion(batchId, progressState, requestCount, apiKey) {
+        // 終わってしまったバッチの失敗。呼び出し側が再開用ファイルを消す目印にする。
+        const terminalError = (message) => Object.assign(new Error(message), { batchTerminal: true });
         const pollMs = 30000; // 30秒
         const maxWaitMs = 24 * 60 * 60 * 1000; // 24時間 (OpenAI バッチの completion_window)
         const maxNoProgressMs = 30 * 60 * 1000; // 30分
@@ -435,7 +479,7 @@ class OpenAIOcrProcessor {
         console.log(`[OpenAI バッチ] 監視開始: batch=${batchId} | 最大待機: 24:00:00 | 進捗停滞上限: 00:30:00`);
 
         while (true) {
-            const batch = await this._getBatchStatus(batchId);
+            const batch = await this._getBatchStatus(batchId, apiKey);
             const completed = (batch.request_counts?.completed || 0) + (batch.request_counts?.failed || 0);
             const total = batch.request_counts?.total || requestCount;
 
@@ -467,22 +511,22 @@ class OpenAIOcrProcessor {
                 if (batch.status === 'completed') {
                     if (batch.output_file_id) {
                         console.log(`[OpenAI バッチ] 結果ダウンロード中...`);
-                        const content = await this._downloadFileContent(batch.output_file_id);
+                        const content = await this._downloadFileContent(batch.output_file_id, apiKey);
                         console.log(`[OpenAI バッチ] 結果取得完了`);
                         return this._parseResultsJsonl(content, requestCount);
                     }
-                    throw new Error('バッチは完了しましたが、output_file_id がありません。');
+                    throw terminalError('バッチは完了しましたが、output_file_id がありません（全件が失敗した可能性があります）。');
                 }
 
                 // エラーファイルがあれば詳細を取得
                 let errorDetail = '';
                 if (batch.error_file_id) {
                     try {
-                        const errorContent = await this._downloadFileContent(batch.error_file_id);
+                        const errorContent = await this._downloadFileContent(batch.error_file_id, apiKey);
                         errorDetail = ` / エラー詳細: ${errorContent.substring(0, 500)}`;
                     } catch (_) { }
                 }
-                throw new Error(`バッチジョブ失敗: ${batch.status}${errorDetail}`);
+                throw terminalError(`バッチジョブ失敗: ${batch.status}${errorDetail}`);
             }
 
             // タイムアウトチェック
@@ -514,14 +558,9 @@ class OpenAIOcrProcessor {
                 if (idx < 0 || idx >= requestCount) continue;
 
                 if (obj.response && obj.response.status_code === 200) {
-                    const text = obj.response.body?.choices?.[0]?.message?.content || '';
                     results[idx] = {
                         response: {
-                            candidates: [{
-                                content: {
-                                    parts: [{ text }]
-                                }
-                            }],
+                            candidates: [toGeminiCandidate(obj.response.body?.choices?.[0])],
                             usageMetadata: toGeminiUsage(obj.response.body?.usage)
                         }
                     };

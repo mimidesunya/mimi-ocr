@@ -335,6 +335,22 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
+    // 設定画面の API キーの一覧（並びが優先順位）。
+    const apiKeyLists = Object.fromEntries(Object.entries({
+        gemini: 'cfgGeminiApiKeys',
+        openai: 'cfgOpenaiApiKeys',
+        claude: 'cfgClaudeApiKeys',
+    }).map(([providerName, id]) => {
+        const container = document.getElementById(id) as HTMLElement;
+        return [providerName, (window as any).apiKeyList.createApiKeyList(container, {
+            name: container.getAttribute('aria-label') || 'APIキー',
+            placeholder: container.dataset.placeholder,
+            buttonClass: 'context-browse-btn',
+            readClipboard: () => (window as any).electronAPI.readClipboardText(),
+            onStatus: setConfigStatus,
+        })];
+    }));
+
     function inputValue(id: string) {
         return (document.getElementById(id) as HTMLInputElement).value.trim();
     }
@@ -484,15 +500,15 @@ document.addEventListener('DOMContentLoaded', () => {
             modelCandidates.map(value => String(value || '').trim()).filter(Boolean)
         )).slice(0, 3);
 
-        setInputValue('cfgGeminiApiKey', gemini.apiKey || '');
+        apiKeyLists.gemini.setKeys(gemini.apiKey, gemini.apiKeys);
         setInputValue('cfgGeminiChatModel1', geminiChatModels[0] || 'gemini-3.1-flash-lite');
         setInputValue('cfgGeminiChatModel2', geminiChatModels[1] || '');
         setInputValue('cfgGeminiChatModel3', geminiChatModels[2] || '');
         setInputValue('cfgGeminiTranscriptionModel', gemini.transcriptionModel || 'gemini-3.5-transcribe');
-        setInputValue('cfgOpenaiApiKey', openai.apiKey || '');
+        apiKeyLists.openai.setKeys(openai.apiKey, openai.apiKeys);
         setInputValue('cfgOpenaiChatModel', openai.chatModel || 'gpt-4o');
         setInputValue('cfgOpenaiTranscriptionModel', openai.transcriptionModel || 'gpt-4o-transcribe-diarize');
-        setInputValue('cfgClaudeApiKey', claude.apiKey || '');
+        apiKeyLists.claude.setKeys(claude.apiKey, claude.apiKeys);
         setInputValue('cfgClaudeChatModel', claude.chatModel || 'claude-opus-4-8');
 
         setInputValue('cfgToolsRootDir', toolsRootDir);
@@ -608,19 +624,32 @@ document.addEventListener('DOMContentLoaded', () => {
         const defaultProviders = defaults.providers || {};
         const defaultTools = defaults.tools || {};
         const previousTools = isPlainObject(previousUser.tools) ? previousUser.tools : {};
+        const previousProviders = isPlainObject(previousUser.providers) ? previousUser.providers : {};
+        // 画面に欄のある設定。これ以外（providers.*.baseUrl・pricing など）は、保存しても消さない。
+        const formProviderNames = ['gemini', 'openai', 'claude'];
+        const formProviderFields = ['apiKey', 'apiKeys', 'chatModel', 'chatModels', 'transcriptionModel'];
+        const formTopLevelKeys = ['providers', 'tools', 'ocr', 'transcription'];
 
         const config: any = {
             providers: {},
         };
+        Object.entries(previousProviders).forEach(([providerName, value]) => {
+            if (!formProviderNames.includes(providerName)) config.providers[providerName] = value;
+        });
 
         function readProvider(providerName: string, fields: Record<string, string>) {
             const provider: any = {};
             const defaultsForProvider = defaultProviders[providerName] || {};
-            const apiKey = inputValue(fields.apiKey);
-            if (apiKey) provider.apiKey = apiKey;
+            const previousProvider = isPlainObject(previousProviders[providerName]) ? previousProviders[providerName] : {};
+            Object.entries(previousProvider).forEach(([fieldName, value]) => {
+                if (!formProviderFields.includes(fieldName)) provider[fieldName] = value;
+            });
+            // 先頭のキーを apiKey、予備を apiKeys に分けて保存する（前の版は apiKey だけを読む）。
+            const apiKeys = apiKeyLists[providerName].getKeys();
+            if (apiKeys.length > 0) provider.apiKey = apiKeys[0];
+            if (apiKeys.length > 1) provider.apiKeys = apiKeys.slice(1);
 
             Object.entries(fields).forEach(([fieldName, inputId]) => {
-                if (fieldName === 'apiKey') return;
                 const value = inputValue(inputId);
                 if (value && value !== defaultsForProvider[fieldName]) {
                     provider[fieldName] = value;
@@ -633,7 +662,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         readProvider('gemini', {
-            apiKey: 'cfgGeminiApiKey',
             transcriptionModel: 'cfgGeminiTranscriptionModel',
         });
         const geminiChatModels = Array.from(new Set([
@@ -652,12 +680,10 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
         readProvider('openai', {
-            apiKey: 'cfgOpenaiApiKey',
             chatModel: 'cfgOpenaiChatModel',
             transcriptionModel: 'cfgOpenaiTranscriptionModel',
         });
         readProvider('claude', {
-            apiKey: 'cfgClaudeApiKey',
             chatModel: 'cfgClaudeChatModel',
         });
 
@@ -677,7 +703,8 @@ document.addEventListener('DOMContentLoaded', () => {
         };
         const stitchEngine = {
             imageDpi: intOrAuto(inputValue('cfgStitchImageDpi'), 300, 72, 600),
-            deskew: 'auto',
+            // 画面に欄が無いので、設定ファイルで変えた値を保存で戻さない。
+            deskew: (isPlainObject(previousTools.stitchEngine) && previousTools.stitchEngine.deskew) || 'auto',
             pdfImageFormat: pdfImageFormat(inputValue('cfgStitchPdfImageFormat')),
             jpegQuality: positiveNumber(inputValue('cfgStitchJpegQuality'), 0.86, 0.1, 0.98),
         };
@@ -704,6 +731,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
         assignIfObjectChanged(config, 'ocr', previousUser.ocr, defaults.ocr);
         assignIfObjectChanged(config, 'transcription', previousUser.transcription, defaults.transcription);
+        Object.entries(previousUser).forEach(([key, value]) => {
+            if (!formTopLevelKeys.includes(key)) config[key] = value;
+        });
 
         loadedUserConfig = config;
         loadedConfig = mergeConfig(defaults, config);
@@ -730,6 +760,8 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const config = readConfigForm();
             const result = await (window as any).electronAPI.saveConfig(config);
+            // 空の行と重複を除いた、保存したとおりの並びに直す。
+            Object.values<any>(apiKeyLists).forEach(list => list.setKeys(list.getKeys()));
             configPathLabel.textContent = result.path || configPathLabel.textContent;
             await refreshRuntimeModelOptions();
             setConfigStatus('保存しました。次の実行から反映されます。', 'success');
@@ -788,22 +820,6 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (err: any) {
             setConfigStatus(`保存先を選べませんでした: ${err.message}`, 'error');
         }
-    });
-    document.querySelectorAll<HTMLButtonElement>('[data-paste-target]').forEach(btn => {
-        btn.addEventListener('click', async () => {
-            const targetId = btn.dataset.pasteTarget;
-            const target = targetId ? document.getElementById(targetId) as HTMLInputElement | null : null;
-            if (!target) return;
-            try {
-                const text = await (window as any).electronAPI.readClipboardText();
-                target.value = text || '';
-                target.focus();
-                target.dispatchEvent(new Event('input', { bubbles: true }));
-                setConfigStatus(text ? 'クリップボードから貼り付けました。' : 'クリップボードに文字列がありません。', text ? 'success' : 'normal');
-            } catch (err: any) {
-                setConfigStatus(`貼り付けに失敗しました: ${err.message}`, 'error');
-            }
-        });
     });
 
     toolHelpCloseBtn.addEventListener('click', closeToolHelpModal);
@@ -923,9 +939,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // ---- 音声認識モデル選択 ----
     audioModelSelect.addEventListener('change', () => {
-        currentAudioModel = audioModelState.normalizeAudioModelSelection(audioModelSelect.value);
+        const nextAudioModel = audioModelState.normalizeAudioModelSelection(audioModelSelect.value);
+        // Parakeet に替えたら Chat API の全体補正を外す（手元で済ませるつもりの本文を外へ送らない）。使うときは入れ直せる。
+        const nextAudioPostprocess = audioModelState.audioPostprocessAfterModelChange(currentAudioModel, nextAudioModel, currentAudioPostprocess);
+        currentAudioModel = nextAudioModel;
         const selectedLabel = audioModelSelect.selectedOptions[0]?.textContent || currentAudioModel;
         log(`音声モデル変更: ${selectedLabel}`);
+        if (nextAudioPostprocess !== currentAudioPostprocess) {
+            currentAudioPostprocess = nextAudioPostprocess;
+            audioPostprocessCheckbox.checked = currentAudioPostprocess;
+            log('Chat API全体補正: Off（Parakeet は手元で書き起こすため外しました。使うときはチェックを入れ直してください）');
+            applyConstraints();
+        }
         saveGuiState();
     });
 
@@ -1193,6 +1218,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function saveGuiState() {
         try {
             localStorage.setItem(GUI_STATE_KEY, JSON.stringify({
+                audioGuiStateVersion: audioModelState.AUDIO_GUI_STATE_VERSION,
                 currentScript,
                 currentOcrTarget,
                 currentAudioModel,
@@ -1267,6 +1293,8 @@ document.addEventListener('DOMContentLoaded', () => {
             setActiveByData(pdfTwoUpBtns, 'pdfTwoUp', String(currentPdfTwoUp));
             setActiveByData(pdfDirectionBtns, 'pdfDirection', currentPdfDirection);
             if (state.currentAudioModel !== parsedState.currentAudioModel ||
+                state.currentAudioPostprocess !== parsedState.currentAudioPostprocess ||
+                state.audioGuiStateVersion !== parsedState.audioGuiStateVersion ||
                 state.currentAudioChatModel !== parsedState.currentAudioChatModel ||
                 state.currentOcrModel !== parsedState.currentOcrModel) {
                 localStorage.setItem(GUI_STATE_KEY, JSON.stringify(state));
@@ -1626,12 +1654,11 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
 
-        const audioOptions = {
-            ...parseAudioModel(currentAudioModel),
-            ...(currentAudioPostprocess
-                ? audioModelState.parseAudioChatModelSelection(currentAudioChatModel)
-                : { postprocessAi: 'off' }),
-        };
+        const audioOptions = audioModelState.buildAudioOptionsFromGuiState({
+            currentAudioModel,
+            currentAudioPostprocess,
+            currentAudioChatModel,
+        });
 
         if (!await ensureSetupBeforeExecute()) {
             return;
@@ -1677,6 +1704,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 log(result.message || 'OpenAI APIキーが未設定です。', 'error');
                 await openConfigModal('settings');
                 setConfigStatus('OpenAI APIキーを config.json タブの OpenAI APIキー欄へ貼って保存してください。', 'error');
+            } else if (result.cancelled) {
+                log('コンソールウィンドウを閉じたため、処理を止めました。', 'error');
             } else {
                 log(`処理失敗 (コード: ${result.code})`, 'error');
             }
@@ -1694,7 +1723,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // ---- IPC ログ受信 ----
     (window as any).electronAPI.onLog((msg: string) => log(msg));
-    (window as any).electronAPI.onError((msg: string) => log(msg, 'error'));
 
     // ---- ログ出力ヘルパー ----
     function log(message: string, type = 'normal') {

@@ -59,18 +59,20 @@ AIサービスごとのAPIキーとモデル上書きをまとめます。APIキ
 
 | キー | 必須 | 説明 |
 | --- | --- | --- |
-| `apiKey` | Gemini利用時に必要 | Gemini API キー。空欄なら `GEMINI_API_KEY` を使います |
+| `apiKey` | Gemini利用時に必要 | Gemini API キー。空欄なら `GEMINI_API_KEY`（無ければ `GOOGLE_API_KEY`）を使います |
+| `apiKeys` | 任意 | 予備の API キーの配列（下の「予備の API キー」） |
 | `chatModels` | 任意 | OCR/文書処理用モデルを優先順に最大3件指定する配列。未指定なら`app.defaults.json`または`GEMINI_CHAT_MODELS`を使います |
 | `chatModel` | 任意 | 旧版互換の単一モデル指定。`chatModels`がなければ第1順位として保持し、第2・第3順位を標準候補で補います |
 | `transcriptionModel` | 任意 | Gemini 音声認識用モデル。未指定なら `app.defaults.json` を使います |
 
-標準の優先順は`gemini-3.1-flash-lite`、`gemini-3.5-flash-lite`、`gemini-3.6-flash`です。通信エラー、空応答、ページマーカー欠落などで同一モデルの再試行を使い切った場合、成功済みページを保持し、未解決ページだけを次順位モデルへ送ります。`SAFETY`やプロンプトのブロック（`promptBlockReason`）など、モデルが応答を拒否した場合は、同じモデルへは送り直しません。複数ページの要求なら1ページずつに分け、それでも拒否されたページは次順位モデルへ送ります（GUI・CLIでモデルを1つ指定していても、`chatModels`の優先順を続けて試します）。すべてのモデルが拒否したページはAIでの後処理をあきらめ、ndlocr-liteの結果（`--prefer_pdf_text`なら埋め込みテキスト）を補正なしで採用します。ndlocrを前処理に使っていない場合は、そのページだけndlocr-liteを実行します。該当ページには`<!-- mimi-ocr-fallback: ndlocr-lite; reason=ai-refused -->`の印が付き、末尾メタデータの`aiRefusedPages`に一覧が残ります。環境変数`GEMINI_CHAT_MODELS`はカンマ区切りで指定できます。
+標準の優先順は`gemini-3.1-flash-lite`、`gemini-3-flash-preview`、`gemini-3.8-flash`です（`app.defaults.json`）。通信エラー、空応答、ページマーカー欠落などで同一モデルの再試行を使い切った場合、成功済みページを保持し、未解決ページだけを次順位モデルへ送ります。`SAFETY`やプロンプトのブロック（`promptBlockReason`）など、モデルが応答を拒否した場合は、同じモデルへは送り直しません。複数ページの要求なら1ページずつに分け、それでも拒否されたページは次順位モデルへ送ります（GUI・CLIでモデルを1つ指定していても、`chatModels`の優先順を続けて試します）。すべてのモデルが拒否したページはAIでの後処理をあきらめ、ndlocr-liteの結果（`--prefer_pdf_text`なら埋め込みテキスト）を補正なしで採用します。ndlocrを前処理に使っていない場合は、そのページだけndlocr-liteを実行します。該当ページには`<!-- mimi-ocr-fallback: ndlocr-lite; reason=ai-refused -->`の印が付き、末尾メタデータの`aiRefusedPages`に一覧が残ります。環境変数`GEMINI_CHAT_MODELS`はカンマ区切りで指定できます。
 
 #### `providers.claude`
 
 | キー | 必須 | 説明 |
 | --- | --- | --- |
-| `apiKey` | Claude利用時に必要 | Anthropic API キー |
+| `apiKey` | Claude利用時に必要 | Anthropic API キー。空欄なら `ANTHROPIC_API_KEY` を使います |
+| `apiKeys` | 任意 | 予備の API キーの配列（下の「予備の API キー」） |
 | `chatModel` | 任意 | OCR/文書処理用モデル。未指定なら `app.defaults.json` を使います |
 
 #### `providers.openai`
@@ -78,8 +80,37 @@ AIサービスごとのAPIキーとモデル上書きをまとめます。APIキ
 | キー | 必須 | 説明 |
 | --- | --- | --- |
 | `apiKey` | OpenAI利用時に必要 | OpenAI API キー。空欄なら `OPENAI_API_KEY` を使います |
+| `apiKeys` | 任意 | 予備の API キーの配列（下の「予備の API キー」） |
 | `chatModel` | 任意 | OCR/文書処理用モデル。未指定なら `app.defaults.json` を使います |
 | `transcriptionModel` | 任意 | OpenAI 音声認識用モデル。未指定なら `app.defaults.json` を使います |
+
+#### 予備の API キー
+
+クレジットが切れたときなどに備えて、サービスごとに API キーを複数入れておけます。書き方は次のどれでも構いません。
+
+- `apiKey` に先頭のキー、`apiKeys` に予備のキーを配列で書く（GUI の設定画面で「キーを追加」から登録すると、この形で保存します。順番は ▲▼ で入れ替えられます）
+- `apiKey` にカンマ区切りで並べる（`"キー1, キー2"`）
+- 環境変数（`GEMINI_API_KEY` など）にカンマ区切りで並べる。`config.json` にキーが1つでもあれば、環境変数のキーは使いません
+
+```json
+{
+  "providers": {
+    "gemini": {
+      "apiKey": "YOUR_GEMINI_API_KEY",
+      "apiKeys": ["YOUR_SPARE_GEMINI_API_KEY"]
+    }
+  }
+}
+```
+
+処理は先頭のキーから使います。次の失敗が返ったときは、同じリクエストを次のキーで送り直し、その実行の間は替えた先のキーを使い続けます（前のキーには戻りません）。OCR、ファイル名の自動変更、音声認識、Chat API による後処理のどれも同じ動きです。
+
+- キーが無効・期限切れ・権限なし（401・403 など）
+- クレジットや1日の割当てを使い切った（402、`insufficient_quota`、`credit balance is too low`、理由の書いていない 429 など）
+
+1分あたりの上限（RPM・TPM）やサーバー側の混雑は、キーを替えずにこれまでどおり待って再試行します。予備も含めてすべてのキーが使えなかったときは、最後のエラーで止まります。ログにはキーの番号（「2 番目」など）だけを出し、キーの値は出しません。
+
+バッチモードのジョブは、作ったキーで最後まで監視します。再開のときは、持っているキーを順に試してジョブを探します。
 
 ### `ocr`
 

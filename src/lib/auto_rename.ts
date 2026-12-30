@@ -5,6 +5,7 @@ const GeminiBatchProcessor = require('./gemini_batch');
 const { ClaudeOcrProcessor } = require('./claude_client');
 const { OpenAIOcrProcessor } = require('./openai_client');
 const { getGeminiChatModel } = require('./gemini_client');
+const { getPathKey } = require('./shared_options');
 
 const NAMING_FRONT_PAGES = 4;
 const NAMING_BACK_PAGES = 4;
@@ -12,7 +13,8 @@ const TITLE_MAX_LENGTH = 80;
 const TEXT_EXCERPT_MAX_CHARS = 12000;
 const AUTO_RENAME_PATTERN = /^\d{4}-\d{2}-\d{2}_[^_]+_.+$/;
 const EVIDENCE_PREFIX_PATTERN = '甲|乙|丙|丁|戊|己|庚|辛|壬|癸|子|丑|寅|卯|辰|巳|午|未|申|酉|戌|亥';
-const HOUHI_AUTO_RENAME_PATTERN = new RegExp(`^(?:\\d{4}-\\d{2}-\\d{2}_[^_]+|(?:${EVIDENCE_PREFIX_PATTERN})\\d+ \\d{4}-\\d{2}-\\d{2}_[^_]+)$`);
+// 号証は「甲1」、枝番つきは「甲2-1」（houhi の証拠番号スタンプと同じ書き方）。
+const HOUHI_AUTO_RENAME_PATTERN = new RegExp(`^(?:\\d{4}-\\d{2}-\\d{2}_[^_]+|(?:${EVIDENCE_PREFIX_PATTERN})\\d+(?:-\\d+)? \\d{4}-\\d{2}-\\d{2}_[^_]+)$`);
 const HOUHI_NAMING_MODE = 'houhi';
 const DOCUMENT_TYPES = Object.freeze([
     '図書',
@@ -30,7 +32,7 @@ const DOCUMENT_TYPES = Object.freeze([
     'その他'
 ]);
 
-const EVIDENCE_LABEL_PATTERN = new RegExp(`^(?:${EVIDENCE_PREFIX_PATTERN})\\d+$`);
+const EVIDENCE_LABEL_PATTERN = new RegExp(`^(?:${EVIDENCE_PREFIX_PATTERN})\\d+(?:-\\d+)?$`);
 
 const POINTS_TO_MM = 25.4 / 72;
 const PAPER_SIZE_TOLERANCE_MM = 4;
@@ -297,6 +299,7 @@ ${documentScalePrompt}
 3. evidenceLabel
 - isEvidence が true の場合だけ、文書中の表示に従って「甲1」「乙2」のように返す
 - 「甲第1号証」「甲1号証」のような表記でも、必ず「甲1」に正規化する
+- 枝番があるとき（「甲第2号証の1」「甲2の1」）は「甲2-1」のように返す
 - isEvidence が false の場合は空文字にする
 
 4. title
@@ -389,7 +392,11 @@ function sanitizeEvidenceLabel(label) {
         .replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
         .trim();
 
-    value = value.replace(new RegExp(`^(${EVIDENCE_PREFIX_PATTERN})第?(\\d+)号証?$`), '$1$2');
+    // 「甲第2号証の1」「甲2の1」「甲2－1」のような枝番つきは「甲2-1」にそろえる（以前は枝番つきを丸ごと落としていた）。
+    value = value.replace(
+        new RegExp(`^(${EVIDENCE_PREFIX_PATTERN})第?(\\d+)(?:号証?)?(?:(?:の|[-‐－−ー])(\\d+))?$`),
+        (_match, prefix, main, branch) => (branch ? `${prefix}${main}-${branch}` : `${prefix}${main}`)
+    );
 
     return EVIDENCE_LABEL_PATTERN.test(value) ? value : '';
 }
@@ -731,6 +738,15 @@ function buildRenamePairs(oldPath, newPath) {
             from: path.join(dir, `${oldStem}_ERROR_merged.md`),
             to: path.join(dir, `${newStem}_ERROR_merged.md`)
         },
+        // 照合の報告と検索できる PDF も、元のファイルと同じ名前で付いていく。
+        {
+            from: path.join(dir, `${oldStem}_照合.html`),
+            to: path.join(dir, `${newStem}_照合.html`)
+        },
+        {
+            from: path.join(dir, `${oldStem}_検索可能.pdf`),
+            to: path.join(dir, `${newStem}_検索可能.pdf`)
+        },
         {
             from: `${oldPath}.batch_state.txt`,
             to: `${newPath}.batch_state.txt`
@@ -742,10 +758,6 @@ function buildRenamePairs(oldPath, newPath) {
     ];
 
     return pairs.filter(pair => path.resolve(pair.from).toLowerCase() !== path.resolve(pair.to).toLowerCase());
-}
-
-function getPathKey(filePath) {
-    return path.resolve(filePath).toLowerCase();
 }
 
 function findRenameConflict(pairs) {
@@ -882,6 +894,8 @@ module.exports = {
     extractNamingExcerptFromOcr,
     getNamingPrompt,
     isAutoRenameFormatted,
+    parseDecisionText,
+    buildRenamePairs,
     readPdfPageSizes,
     maybeAutoRenameDocument
 };

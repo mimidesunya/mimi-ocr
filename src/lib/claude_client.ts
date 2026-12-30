@@ -1,16 +1,10 @@
 const Anthropic = require('@anthropic-ai/sdk');
-const { getProviderConfig } = require('./gemini_client');
+const { getProviderConfig, getApiKeyChain } = require('./gemini_client');
+const { withApiKeyFallback } = require('./api_keys');
+const { formatTime } = require('./format_time');
 
 function getClaudeConfig() {
     return getProviderConfig('claude');
-}
-
-function formatTime(ms) {
-    if (isNaN(ms) || ms < 0) return "00:00:00";
-    const seconds = Math.floor((ms / 1000) % 60);
-    const minutes = Math.floor((ms / (1000 * 60)) % 60);
-    const hours = Math.floor(ms / (1000 * 60 * 60));
-    return [hours, minutes, seconds].map(v => String(v).padStart(2, '0')).join(':');
 }
 
 function normalizeAnthropicBaseUrl(baseUrl) {
@@ -22,27 +16,36 @@ function normalizeAnthropicBaseUrl(baseUrl) {
  * Claude API クライアント
  */
 class ClaudeClient {
-    apiKey;
+    keys;
+    clients = new Map();
     baseUrl;
     model;
     timeoutMs;
     maxRetries;
-    client;
 
     constructor() {
-        const config = getClaudeConfig();
-        if (!config || !config.apiKey) throw new Error("Claude API Key not found in config.json");
-        this.apiKey = config.apiKey;
+        const config = getClaudeConfig() || {};
+        this.keys = getApiKeyChain('claude');
+        if (this.keys.size === 0) throw new Error("Claude の API キーがありません。config.json の providers.claude.apiKey か ANTHROPIC_API_KEY を設定してください。");
         this.baseUrl = config.baseUrl || "https://api.anthropic.com/v1/messages";
         this.model = config.chatModel || "claude-opus-4-8";
         this.timeoutMs = config.timeoutMs || 300000;
         this.maxRetries = config.maxRetries || 3;
-        this.client = new Anthropic({
-            apiKey: this.apiKey,
-            baseURL: normalizeAnthropicBaseUrl(this.baseUrl),
-            timeout: this.timeoutMs,
-            maxRetries: this.maxRetries
-        });
+    }
+
+    // キーごとの SDK クライアント。予備のキーへ替わったら、そのキーのクライアントを作る。
+    clientFor(apiKey) {
+        let client = this.clients.get(apiKey);
+        if (!client) {
+            client = new Anthropic({
+                apiKey,
+                baseURL: normalizeAnthropicBaseUrl(this.baseUrl),
+                timeout: this.timeoutMs,
+                maxRetries: this.maxRetries
+            });
+            this.clients.set(apiKey, client);
+        }
+        return client;
     }
 
     /**
@@ -64,7 +67,7 @@ class ClaudeClient {
         };
 
         try {
-            return await this.client.messages.create(body);
+            return await withApiKeyFallback(this.keys, (apiKey) => this.clientFor(apiKey).messages.create(body));
         } catch (err) {
             const status = err && typeof err.status === 'number' ? ` ${err.status}` : '';
             const msg = err && err.message ? err.message : String(err);
@@ -155,7 +158,9 @@ class ClaudeOcrProcessor {
                                         parts: response.content
                                             .filter(c => c.type === 'text')
                                             .map(c => ({ text: c.text }))
-                                    }
+                                    },
+                                    // 出力の上限で切れた応答を、Gemini と同じ名前で伝える（切れた頁を完了扱いにしないため）。
+                                    finishReason: response.stop_reason === 'max_tokens' ? 'MAX_TOKENS' : 'STOP'
                                 }],
                                 // 費用の集計のため、利用量を Gemini 形式でも残す。
                                 usageMetadata: response.usage ? {

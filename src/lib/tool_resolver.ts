@@ -8,6 +8,8 @@ const { getProjectRoot, loadConfig } = require('./gemini_client');
 
 const FFMPEG_ZIP_URL = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip';
 const FFMPEG_SHA_URL = `${FFMPEG_ZIP_URL}.sha256`;
+// ダウンロードで通信が止まったまま待ち続けないよう、これだけ無通信が続いたら打ち切る。
+const DOWNLOAD_IDLE_TIMEOUT_MS = 60 * 1000;
 // 設定で指定された ndlocr-lite がこれより古ければ知らせる（1.4.0 から pip で入れられる形になり、--sourcepdf・--pdf-output・--json-only がそろった）。
 const NDLOCR_MIN_VERSION = [1, 4, 0];
 // ndlocr-lite 1.4.0・2.0.0 の CLI は Python 3.11 以上（pyproject の requires-python）。
@@ -126,21 +128,24 @@ function findOnPath(commandName) {
     return null;
 }
 
-function requestStream(url, redirectCount = 0): Promise<any> {
+function requestStream(url, redirectCount = 0, timeoutMs = DOWNLOAD_IDLE_TIMEOUT_MS): Promise<any> {
     if (redirectCount > 5) return Promise.reject(new Error(`Too many redirects: ${url}`));
     return new Promise((resolve, reject) => {
+        let response = null;
         const req = https.get(url, {
             headers: {
                 'User-Agent': 'mimi-ocr-tool-resolver',
                 'Accept': '*/*',
             },
+            timeout: timeoutMs,
         }, (res) => {
+            response = res;
             const status = res.statusCode || 0;
             const location = res.headers.location;
             if (status >= 300 && status < 400 && location) {
                 res.resume();
                 const nextUrl = new URL(location, url).toString();
-                requestStream(nextUrl, redirectCount + 1).then(resolve, reject);
+                requestStream(nextUrl, redirectCount + 1, timeoutMs).then(resolve, reject);
                 return;
             }
             if (status < 200 || status >= 300) {
@@ -151,6 +156,13 @@ function requestStream(url, redirectCount = 0): Promise<any> {
                 return;
             }
             resolve(res);
+        });
+        // 接続中・応答待ち・本文の受信中のどこで止まっても、無通信が続いたら打ち切る。
+        req.on('timeout', () => {
+            if (response && response.complete) return;
+            const err = new Error(`通信が ${Math.round(timeoutMs / 1000)} 秒止まったため打ち切りました: ${url}`);
+            if (response) response.destroy(err);
+            req.destroy(err);
         });
         req.on('error', reject);
     });
@@ -164,7 +176,8 @@ async function downloadFile(url, destPath) {
         stream.pipe(file);
         file.on('finish', () => file.close(resolve));
         file.on('error', reject);
-        stream.on('error', reject);
+        // 受信が途中で切れたら、書きかけのファイルを閉じてから失敗にする。
+        stream.on('error', (err) => file.close(() => reject(err)));
     });
 }
 
@@ -236,7 +249,10 @@ function ensureWindowsFfmpegFromZip(zipPath, targetBinDir) {
     if (readmeEntry) writeZipEntry(zip, readmeEntry, path.join(path.dirname(targetBinDir), 'README.txt'));
 }
 
-async function ensureWindowsFfmpeg() {
+// fetchers は試験用（ダウンロードと SHA256 の確認を差し替える）。
+async function ensureWindowsFfmpegUncached(fetchers: any = {}) {
+    const download = fetchers.downloadFile || downloadFile;
+    const verify = fetchers.verifySha256IfAvailable || verifySha256IfAvailable;
     const ffmpegDir = path.join(getToolsRoot(), 'ffmpeg');
     const binDir = path.join(ffmpegDir, 'bin');
     const ffmpegPath = path.join(binDir, 'ffmpeg.exe');
@@ -247,25 +263,47 @@ async function ensureWindowsFfmpeg() {
     }
 
     const downloadsDir = path.join(getToolsRoot(), 'downloads');
-    const zipPath = path.join(downloadsDir, 'ffmpeg-release-essentials.zip');
+    // 別のプロセスが同時に取りにいっても同じファイルへ書かないよう、名前にプロセス番号を入れる。
+    const zipPath = path.join(downloadsDir, `ffmpeg-release-essentials-${process.pid}.zip`);
     ensureDir(downloadsDir);
 
     console.log('[tools] ffmpegを自動取得します。初回だけ時間がかかります。');
-    await downloadFile(FFMPEG_ZIP_URL, zipPath);
-    await verifySha256IfAvailable(zipPath, FFMPEG_SHA_URL);
-
     const stagingDir = `${ffmpegDir}.staging-${process.pid}-${Date.now()}`;
     try {
+        await download(FFMPEG_ZIP_URL, zipPath);
+        await verify(zipPath, FFMPEG_SHA_URL);
+
         fs.rmSync(stagingDir, { recursive: true, force: true });
         ensureWindowsFfmpegFromZip(zipPath, path.join(stagingDir, 'bin'));
         fs.rmSync(ffmpegDir, { recursive: true, force: true });
         fs.renameSync(stagingDir, ffmpegDir);
     } finally {
         fs.rmSync(stagingDir, { recursive: true, force: true });
+        // zip（約100MB）は展開したら要らない。失敗したときの書きかけも残さない。
+        try { fs.rmSync(zipPath, { force: true }); } catch (_err) {}
     }
 
     console.log(`[tools] ffmpegを準備しました: ${ffmpegPath}`);
     return { ffmpegPath, ffprobePath };
+}
+
+// 並行して始まった処理（バッチの音声など）が同時に ffmpeg を取りにいかないよう、準備中の約束を共有する。
+let ffmpegInFlight = null;
+
+function ensureWindowsFfmpeg(fetchers: any = {}) {
+    if (!ffmpegInFlight) {
+        ffmpegInFlight = ensureWindowsFfmpegUncached(fetchers).finally(() => { ffmpegInFlight = null; });
+    }
+    return ffmpegInFlight;
+}
+
+// ffprobe を探すだけで、取りにはいかない。PATH、次に自動で取った ffmpeg の隣（外部ツール保存先）。無ければ ''。
+function findInstalledFfprobe() {
+    const exeName = process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe';
+    const onPath = findOnPath(exeName);
+    if (onPath) return onPath;
+    const downloaded = path.join(getToolsRoot(), 'ffmpeg', 'bin', exeName);
+    return isExecutableFile(downloaded) ? downloaded : '';
 }
 
 async function resolveFfmpegTools(settings: any = {}) {
@@ -856,6 +894,28 @@ function parakeetTorchIndexUrl(settings: any = {}) {
     return process.platform === 'darwin' ? '' : PARAKEET_TORCH_INDEX_URL;
 }
 
+// 入っている環境の印（.mimi-installed の中身。無ければ ''）と今の取得元から、やることを決める。
+// - 印が今の設定と同じ: 何もしない（upToDate）
+// - torch の取得元（tools.parakeet.torchIndexUrl）が変わった: torch / torchaudio を --force-reinstall で入れ直す。
+//   同じ版が入っていると pip は「入っている」と見て何もせず、CUDA の違う版に替わらないため。
+// - 印が無い・読めない（初回、途中で止まった）: ふつうに入れる
+function planParakeetInstall(installedMarker, indexUrl) {
+    const marker = JSON.stringify({ torchIndexUrl: indexUrl, packages: PARAKEET_PACKAGES });
+    const upToDate = installedMarker === marker;
+    let installedIndexUrl = null;
+    try {
+        const parsed = JSON.parse(String(installedMarker || ''));
+        if (typeof parsed?.torchIndexUrl === 'string') installedIndexUrl = parsed.torchIndexUrl;
+    } catch (_err) {
+    }
+    const reinstallTorch = !upToDate && installedIndexUrl !== null && installedIndexUrl !== indexUrl;
+    const torchArgs = ['-m', 'pip', 'install', '--disable-pip-version-check'];
+    if (reinstallTorch) torchArgs.push('--force-reinstall');
+    torchArgs.push('torch', 'torchaudio');
+    if (indexUrl) torchArgs.push('--index-url', indexUrl);
+    return { marker, upToDate, reinstallTorch, torchArgs };
+}
+
 async function ensureParakeetVenv(settings: any = {}) {
     const configuredPython = String(settings.pythonPath || '').trim();
     if (configuredPython) {
@@ -873,14 +933,14 @@ async function ensureParakeetVenv(settings: any = {}) {
     const venvPython = getVenvPythonPath(venvDir);
     const markerPath = path.join(venvDir, '.mimi-installed');
     const indexUrl = parakeetTorchIndexUrl(settings);
-    const marker = JSON.stringify({ torchIndexUrl: indexUrl, packages: PARAKEET_PACKAGES });
 
     if (isExecutableFile(venvPython)) {
         const version = getPythonVersion(venvPython);
         if (!version || compareVersionNumbers(version, PARAKEET_MIN_PYTHON) < 0) {
             console.warn('[tools] Parakeet用のPython環境を起動できない、または古いため作り直します。');
             fs.rmSync(venvDir, { recursive: true, force: true });
-        } else if (readTextIfExists(markerPath) === marker && canImportParakeet(venvPython)) {
+        } else if (planParakeetInstall(readTextIfExists(markerPath), indexUrl).upToDate) {
+            // 印が合っていれば入っているとみなす。読み込みの確認は torch と NeMo を起こして数秒かかるので、入れた直後にだけする。
             return venvPython;
         }
     }
@@ -911,22 +971,26 @@ async function ensureParakeetVenv(settings: any = {}) {
         }
     }
 
+    // 環境を作り直したときは印も消えているので、ここで読む。
+    const plan = planParakeetInstall(readTextIfExists(markerPath), indexUrl);
     const started = Date.now();
-    console.log(`[tools] Parakeet（PyTorch・NeMo・Silero VAD・transformers）を入れます。初回だけ約6GBを取り、10分ほどかかります: ${venvDir}`);
+    if (plan.reinstallTorch) {
+        console.log(`[tools] tools.parakeet.torchIndexUrl が変わったので、PyTorch を入れ直します（数GBを取り直します）: ${venvDir}`);
+    } else {
+        console.log(`[tools] Parakeet（PyTorch・NeMo・Silero VAD・transformers）を入れます。初回だけ約6GBを取り、10分ほどかかります: ${venvDir}`);
+    }
     runChecked(venvPython, ['-m', 'pip', 'install', '--disable-pip-version-check', '--upgrade', 'pip'], toolsRoot);
-    const torchArgs = ['-m', 'pip', 'install', '--disable-pip-version-check', 'torch', 'torchaudio'];
-    if (indexUrl) torchArgs.push('--index-url', indexUrl);
-    runChecked(venvPython, torchArgs, toolsRoot);
+    runChecked(venvPython, plan.torchArgs, toolsRoot);
     runChecked(venvPython, ['-m', 'pip', 'install', '--disable-pip-version-check', ...PARAKEET_PACKAGES], toolsRoot);
     if (!canImportParakeet(venvPython)) {
         throw new Error('Parakeet のPythonパッケージを読み込めませんでした。上の pip の表示を確認してください。');
     }
-    fs.writeFileSync(markerPath, marker, 'utf-8');
+    fs.writeFileSync(markerPath, plan.marker, 'utf-8');
     console.log(`[tools] Parakeet を準備しました（${formatElapsed(Date.now() - started)}）。`);
     return venvPython;
 }
 
-async function resolveParakeet(settings: any = {}) {
+async function resolveParakeetUncached(settings: any = {}) {
     ensureDir(getToolsRoot());
     const pythonPath = await ensureParakeetVenv(settings);
     const cacheDir = String(settings.cacheDir || '').trim()
@@ -936,14 +1000,39 @@ async function resolveParakeet(settings: any = {}) {
     return { pythonPath, cacheDir };
 }
 
+// 同じ設定の Parakeet の準備は、プロセスの中で1回だけにする（音声ファイルごとに Python を起こして確かめ直さない）。
+// 失敗は覚えない（次のファイルでやり直せる）。prepare は試験用。
+const parakeetResolved = new Map();
+
+function resolveParakeet(settings: any = {}, prepare = resolveParakeetUncached) {
+    const key = JSON.stringify([
+        getToolsRoot(),
+        String(settings.pythonPath || '').trim(),
+        String(settings.basePythonPath || '').trim(),
+        String(settings.torchIndexUrl ?? '').trim(),
+        settings.autoInstall !== false,
+        String(settings.cacheDir || '').trim(),
+    ]);
+    let pending = parakeetResolved.get(key);
+    if (!pending) {
+        pending = prepare(settings);
+        parakeetResolved.set(key, pending);
+        pending.catch(() => parakeetResolved.delete(key));
+    }
+    return pending;
+}
+
 module.exports = {
-    getToolsRoot,
     resolveFfmpegTools,
+    findInstalledFfprobe,
     resolveNdlocrLite,
     resolveParakeet,
     // 試験用
     _internal: {
         parakeetTorchIndexUrl,
+        planParakeetInstall,
+        requestStream,
+        ensureWindowsFfmpeg,
         UV_VERSION,
         UV_PYTHON_VERSION,
         NDLOCR_LINES,

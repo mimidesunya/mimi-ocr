@@ -231,6 +231,10 @@ function main() {
 
   assertSafeReleasePath(releaseRoot);
 
+  // 消したソースの古いビルド結果を配布物に入れないよう、dist を消してから作り直す。
+  console.log('[release] Cleaning dist');
+  fs.rmSync(path.join(repoRoot, 'dist'), { recursive: true, force: true });
+
   console.log('[release] Building TypeScript assets');
   runNpm(['run', 'build']);
 

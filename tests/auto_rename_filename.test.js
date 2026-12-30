@@ -178,3 +178,27 @@ test('auto rename prompt gives the AI today date instead of letting it guess', (
         assert.match(getNamingPrompt(mode, 'scan.pdf'), new RegExp(`今日の日付（${today}）`));
     }
 });
+
+test('auto rename keeps evidence branch numbers and renames companion outputs', () => {
+    const { parseDecisionText, isAutoRenameFormatted, buildRenamePairs } = require('../dist/src/lib/auto_rename.js');
+
+    const label = (evidenceLabel) => parseDecisionText(
+        JSON.stringify({ date: '2026-03-01', isEvidence: true, evidenceLabel, title: '契約書' }),
+        'houhi'
+    ).evidenceLabel;
+    assert.equal(label('甲第2号証の1'), '甲2-1');
+    assert.equal(label('甲2の1'), '甲2-1');
+    assert.equal(label('乙１２－３'), '乙12-3');
+    assert.equal(label('甲第1号証'), '甲1');
+    assert.equal(label('甲1'), '甲1');
+    assert.equal(label('別紙1'), '');
+
+    assert.equal(isAutoRenameFormatted('甲2-1 2026-03-01_契約書.pdf', 'houhi'), true);
+    assert.equal(isAutoRenameFormatted('甲2 2026-03-01_契約書.pdf', 'houhi'), true);
+
+    const targets = buildRenamePairs(path.join('C:', 'case', 'scan.pdf'), path.join('C:', 'case', '甲2-1 2026-03-01_契約書.pdf'))
+        .map(pair => `${path.basename(pair.from)} -> ${path.basename(pair.to)}`);
+    assert.ok(targets.includes('scan_照合.html -> 甲2-1 2026-03-01_契約書_照合.html'));
+    assert.ok(targets.includes('scan_検索可能.pdf -> 甲2-1 2026-03-01_契約書_検索可能.pdf'));
+    assert.ok(targets.includes('scan_paged.md -> 甲2-1 2026-03-01_契約書_paged.md'));
+});

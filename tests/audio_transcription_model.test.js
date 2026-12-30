@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
-const { mapTranscriptItemsToOriginalTime } = require('../dist/src/lib/audio_silence.js');
+const { mapTranscriptItemsToOriginalTime, _internal: audioSilenceInternal } = require('../dist/src/lib/audio_silence.js');
 const {
     getProviderConfig,
     getProviderModel,
@@ -47,6 +47,7 @@ const {
     buildHouhiTranscriptMarkdown,
     buildTranscriptOutputPlan,
     parseTranscriptMarkdown,
+    parseTranscriptResponse,
     parseTranscriptionSettingsComment,
     assessExistingTranscriptForReuse,
     writeTranscriptMarkdown,
@@ -80,6 +81,7 @@ test('GUI cloud audio selections use configured models and migrate only known le
         contextText: '固有名詞',
     };
     assert.deepEqual(migrateAudioGuiState(original), {
+        audioGuiStateVersion: 2,
         currentAudioModel: 'gemini:auto',
         currentAudioPostprocess: true,
         currentAudioChatModel: 'auto:auto',
@@ -178,7 +180,7 @@ test('built GUI uses comboboxes consistently for every runtime model selection',
     assert.match(mainSource, /ipcMain\.handle\('read-clipboard-text'.*clipboard\.readText\(\)/s);
     assert.match(preloadSource, /readClipboardText:\s*\(\) =>\s*ipcRenderer\.invoke\('read-clipboard-text'\)/s);
     assert.doesNotMatch(preloadSource, /\bclipboard\.readText\(/);
-    assert.match(rendererSource, /data-paste-target|pasteTarget/);
+    assert.match(rendererSource, /readClipboard: \(\) => window\.electronAPI\.readClipboardText\(\)/);
 });
 
 test('OCR runtime model selection overrides the configured provider model', () => {
@@ -1611,4 +1613,189 @@ test('the short correction path keeps punctuation and word fixes that do not tou
     } finally {
         global.fetch = originalFetch;
     }
+});
+
+test('CLI arguments: every accepted spelling still parses, including what the GUI passes', () => {
+    const parsed = parseArgs([
+        '--provider', 'parakeet', '--model=m', '--language', 'en', '--target=houhi', '--mode', 'batch',
+        '--batch_size=3', '--auto_rename', '--no_skip_formatted_rename', '--context-text', 'ctx', '--context_file=c.txt',
+        '--postprocess_ai', 'off', '--postprocess-model=pm', '--parakeet-device', 'cpu', '--parakeet_python', 'py',
+        '--no-diarize', '--vad_threshold', '0.4', '--loudnorm=off', '--trim-silence', '--silence_threshold_db=-40',
+        '--min-silence-sec', '2', '--silence_padding_sec', '0.3', 'a.mp3', 'b.wav',
+    ]);
+    assert.deepEqual(parsed.options, {
+        provider: 'parakeet',
+        model: 'm',
+        language: 'en',
+        target: 'houhi',
+        mode: 'batch',
+        batchSize: '3',
+        autoRename: true,
+        skipFormattedRename: false,
+        contextText: 'ctx',
+        contextFile: 'c.txt',
+        postprocessAi: 'off',
+        postprocessModel: 'pm',
+        parakeetDevice: 'cpu',
+        parakeetPython: 'py',
+        diarize: 'off',
+        vadThreshold: '0.4',
+        loudnorm: 'off',
+        trimSilence: true,
+        silenceThresholdDb: '-40',
+        minSilenceSec: '2',
+        silencePaddingSec: '0.3',
+    });
+    assert.deepEqual(parsed.files, ['a.mp3', 'b.wav']);
+
+    assert.deepEqual(parseArgs([
+        '--batch-size', '5', '--no-auto-rename', '--skip-formatted-rename', '--diarize', '--no_trim_silence',
+        '--context-file', 'd.txt', '--postprocess-ai=gemini', '--postprocess_model=pm2', '-h',
+    ]).options, {
+        batchSize: '5',
+        autoRename: false,
+        skipFormattedRename: true,
+        diarize: 'on',
+        trimSilence: false,
+        contextFile: 'd.txt',
+        postprocessAi: 'gemini',
+        postprocessModel: 'pm2',
+        help: true,
+    });
+    assert.equal(parseArgs(['--diarize=off']).options.diarize, 'off');
+    assert.equal(parseArgs(['--no_diarize']).options.diarize, 'off');
+    assert.equal(parseArgs(['--help']).options.help, true);
+
+    // GUI（src/gui/main.ts）が音声認識に渡す引数の形
+    const gui = parseArgs([
+        '--target=general', '--provider=parakeet', '--model=auto', '--postprocess-ai=off',
+        '--postprocess-model=chat-model', '--mode=sync', '--batch_size=4', '--no_auto_rename',
+        '--no_skip_formatted_rename', '--no_trim_silence', '--context-file=C:\\Temp\\mimi-ocr-context-1.txt',
+        'C:\\録音\\会議 1.m4a',
+    ]);
+    assert.deepEqual(gui.files, ['C:\\録音\\会議 1.m4a']);
+    assert.equal(gui.options.contextFile, 'C:\\Temp\\mimi-ocr-context-1.txt');
+    assert.equal(gui.options.postprocessAi, 'off');
+});
+
+test('CLI arguments: a misspelled option or provider stops with a message instead of becoming a file name or OpenAI', () => {
+    assert.throws(() => parseArgs(['--provder=gemini', 'a.mp3']), /不明なオプションです: --provder=gemini/);
+    assert.throws(() => parseArgs(['--trim_silense', 'a.mp3']), /不明なオプションです: --trim_silense/);
+    assert.throws(() => parseArgs(['--auto_rename=true', 'a.mp3']), /不明なオプションです/);
+    assert.throws(() => parseArgs(['a.mp3', '--model']), /--model の後ろに値がありません/);
+    // -- の後ろと、- 1つで始まる名前はファイル
+    assert.deepEqual(parseArgs(['--mode=sync', '--', '--weird-name.mp3']).files, ['--weird-name.mp3']);
+    assert.deepEqual(parseArgs(['-odd.mp3']).files, ['-odd.mp3']);
+
+    assert.throws(() => normalizeOptions({ provider: 'opnai' }), /未対応の音声認識プロバイダーです: opnai/);
+    for (const [given, expected] of [['openai', 'openai'], [' OpenAI ', 'openai'], ['gemini', 'gemini'], ['parakeet', 'parakeet'], ['nemo', 'parakeet']]) {
+        assert.equal(normalizeOptions({ provider: given }).provider, expected);
+    }
+
+    // CLI として起動しても、API を呼ぶ前に止まる
+    const result = spawnSync(process.execPath, [
+        path.join(__dirname, '..', 'dist', 'src', 'transcribe_audio.js'),
+        '--provder=gemini',
+        'missing.mp3',
+    ], { cwd: path.join(__dirname, '..'), encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /不明なオプションです: --provder=gemini/);
+    assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /ファイルが見つかりません/);
+});
+
+test('Gemini Transcribe request follows --language instead of always sending ja-JP', () => {
+    const audioPart = { fileData: { fileUri: 'files/example', mimeType: 'audio/m4a' } };
+    const languageCodes = language => buildGeminiTranscribeRequest(audioPart, {
+        model: 'gemini-3.5-transcribe',
+        language,
+    }).generation_config.transcription_config.language_codes;
+    assert.deepEqual(languageCodes('ja'), ['ja-JP']);
+    assert.deepEqual(languageCodes('en'), ['en-US']);
+    assert.deepEqual(languageCodes('ko-KR'), ['ko-KR']);
+    assert.deepEqual(languageCodes(undefined), ['ja-JP']);
+    // auto は言語を指定しない
+    assert.equal(languageCodes('auto'), undefined);
+    assert.equal(normalizeOptions(parseArgs(['--language=en', 'a.mp3']).options).language, 'en');
+});
+
+test('a plain-text transcript without speaker labels is not given invented alternating speakers', () => {
+    const items = parseTranscriptResponse('最初の段落です。\n\n次の段落です。\n\n三つ目の段落です。');
+    assert.deepEqual(items, [
+        { speaker: '話者不明', time: '', text: '最初の段落です。' },
+        { speaker: '話者不明', time: '', text: '次の段落です。' },
+        { speaker: '話者不明', time: '', text: '三つ目の段落です。' },
+    ]);
+    assert.ok(items.every(item => item.speakerId === undefined));
+    // 話者の書かれた行は、書かれたとおりに読む
+    assert.deepEqual(parseTranscriptResponse('[00:01] 田中: おはようございます。\n佐藤：はい。'), [
+        { speaker: '田中', time: '00:01', text: 'おはようございます。' },
+        { speaker: '佐藤', time: '', text: 'はい。' },
+    ]);
+});
+
+test('with silence trimming the AI prompts carry the user file name, not the temporary file name', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mimi-audio-prompt-name-'));
+    const trimmedPath = path.join(tempDir, 'mimi-ocr-audio-trim-1700000000000-abc123.m4a');
+    const sourcePath = path.join(tempDir, '2026-01-15_打合せ.m4a');
+    fs.writeFileSync(trimmedPath, 'synthetic-audio-bytes');
+    const originalFetch = global.fetch;
+
+    const run = async preprocess => {
+        const requests = [];
+        global.fetch = async (url, init) => {
+            requests.push({ url: String(url), init });
+            if (String(url).includes('/audio/transcriptions')) {
+                return {
+                    ok: true,
+                    status: 200,
+                    text: async () => JSON.stringify({ items: [{ speaker: '話者1', time: '00:01', text: '始めます' }] }),
+                };
+            }
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({
+                    choices: [{ message: { content: JSON.stringify({ items: [{ id: 1, speaker: '話者1', time: '00:01', text: '始めます。' }] }) } }],
+                }),
+            };
+        };
+        await transcribePreparedAudio(preprocess, {
+            provider: 'openai',
+            model: 'gpt-4o-transcribe',
+            openaiApiKey: 'synthetic-test-key',
+            openaiBaseUrl: 'https://example.test/v1/chat/completions',
+            openaiChatModel: 'configured-chat-model',
+            language: 'ja',
+            target: 'general',
+            contextText: '',
+            postprocessAi: 'auto',
+            silenceTrim: {},
+        });
+        assert.equal(requests.length, 2);
+        return {
+            transcriptionPrompt: String(requests[0].init.body.get('prompt')),
+            postprocessBody: String(requests[1].init.body),
+        };
+    };
+
+    try {
+        const trimmed = await run({ audioPath: trimmedPath, sourcePath, silenceTrimmed: true });
+        for (const prompt of [trimmed.transcriptionPrompt, trimmed.postprocessBody]) {
+            assert.match(prompt, /2026-01-15_打合せ\.m4a/);
+            assert.doesNotMatch(prompt, /mimi-ocr-audio-trim/);
+        }
+        // 元のファイルが分からないとき（前からの呼び方）は、渡された音声の名前を使う
+        const plain = await run({ audioPath: trimmedPath });
+        assert.match(plain.transcriptionPrompt, /mimi-ocr-audio-trim-1700000000000-abc123\.m4a/);
+    } finally {
+        global.fetch = originalFetch;
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+});
+
+test('silence detection reads only the audio stream', () => {
+    const args = audioSilenceInternal.buildSilenceDetectArgs('movie.mp4', -35, 1);
+    assert.ok(args.indexOf('-vn') > args.indexOf('-i'));
+    assert.ok(args.indexOf('-vn') < args.indexOf('-f'));
+    assert.ok(args.includes('silencedetect=noise=-35dB:d=1'));
 });

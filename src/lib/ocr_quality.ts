@@ -25,13 +25,16 @@ function bodyCharacters(text) {
 /** 同じ字・同じ句の異常な繰り返し（■の暴走など）。理由の文を返す。 */
 function detectRunaway(text) {
     const body = String(text || '').replace(COMMENT_PATTERN, '').replace(MARKER_PATTERN, '');
-    const sameChar = body.match(/(.)\1{299,}/u);
+    // 空白の連なり（字下げや桁そろえ）は数えない。
+    const sameChar = body.match(/(\S)\1{299,}/u);
     if (sameChar) {
         return `同じ字「${sameChar[1]}」が ${sameChar[0].length} 字続いています`;
     }
     // 2〜40 字の句が 15 回以上そのまま続く（空白・改行を挟んでもよい）。
-    const repeated = body.match(/([^\s]{2,40}?)(?:\s*\1){14,}/u);
-    if (repeated) {
+    // 1つの字だけでできた句（黒塗りの ■ が 30 字、目次の「……」、罫線の「----」など）は
+    // 上の「同じ字が 300 字」で見るので、ここでは数えない。
+    for (const repeated of body.matchAll(/([^\s]{2,40}?)(?:\s*\1){14,}/gu)) {
+        if (new Set(repeated[1]).size < 2) continue;
         const count = Math.round(repeated[0].replace(/\s/g, '').length / repeated[1].length);
         return `同じ句「${repeated[1].slice(0, 20)}」が約 ${count} 回続いています`;
     }

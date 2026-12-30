@@ -2,7 +2,7 @@
 
 ## 全体像
 
-このプロジェクトは、TypeScript で実装された OCR / 文書変換ロジックを中心に、Electron GUI と .NET ランチャーを組み合わせた構成です。
+このプロジェクトは、TypeScript で実装された OCR / 文書変換ロジックを中心に、Electron GUI と起動用の小さなランチャーを組み合わせた構成です。ランチャーは、Windows では Win32 のネイティブ版（MinGW-w64 が無い環境でビルドしたときは .NET 版）、macOS では `.app` バンドルです。
 
 ## 主要コンポーネント
 
@@ -25,7 +25,7 @@
 | `src/gui/main.ts` | Electron メインプロセス。GUI からCLIを起動 |
 | `src/gui/renderer.ts` | フロントエンドの状態管理とイベント処理 |
 | `scripts/build_launcher.js` | 実行 OS に応じたランチャー生成スクリプトを呼び分け |
-| `platforms/windows/launcher/native_launcher.c` | Windows 用の小型ネイティブランチャー。`npm run gui` を起動 |
+| `platforms/windows/launcher/native_launcher.c` | Windows 用の小型ネイティブランチャー。配布パッケージでは同梱の Electron を直接起動し、開発用のフォルダでは `npm run gui` を起動 |
 | `platforms/windows/launcher/Launcher.cs` | MinGW-w64 がない場合の .NET フォールバックランチャー |
 | `platforms/macos/build_launcher.js` | Mac 用 `.app` バンドルランチャーを生成 |
 

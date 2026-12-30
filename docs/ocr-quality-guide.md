@@ -18,18 +18,16 @@ MIMI OCR では、新機能の追加よりも、実務文書で出力品質が�
 
 ## 評価セット
 
-```text
-benchmark/datasets/
-  municipal-documents/
-  court-records/
-  old-books/
-  vertical-text/
-  tables/
-  handwritten/
-  bad-scan/
-  split-scan/
-  audio/
-```
+今ある評価セットは `benchmark/corpus/` の4書類（裁判所サイトの判決 PDF 2件と、合成の準備書面・証拠説明書）で、`benchmark/bench.py` がスキャン相当と FAX 相当の画像にして読ませ、採点します。構成と使い方は [benchmark/README.md](../benchmark/README.md) にあります。
+
+次の種類は、まだ評価セットがありません。追加するときは、公開できる正解だけを `benchmark/corpus/` に載せます。
+
+- 自治体文書
+- 古書、縦書き
+- 表の多い書類（今は証拠説明書の1件だけ）
+- 手書き
+- 状態の悪いスキャン、分割スキャン
+- 音声
 
 ## Provider 比較
 

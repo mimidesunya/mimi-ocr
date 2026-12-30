@@ -17,8 +17,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
         ipcRenderer.invoke('prepare-ndlocr-root'),
     onLog: (callback) =>
         ipcRenderer.on('script-log', (_event, value) => callback(value)),
-    onError: (callback) =>
-        ipcRenderer.on('script-error', (_event, value) => callback(value)),
     getPathForFile: (file) =>
         webUtils.getPathForFile(file),
     readClipboardText: () =>

@@ -39,6 +39,16 @@ function findPagedMd(pdfPath: string): string {
 }
 
 /**
+ * 末尾の設定メタデータ（<!-- mimi-ocr-settings ... -->）を本文から分ける。
+ * 付いたままだと最後のページの本文に数えられ、白紙の最後のページが落ちない。
+ */
+function splitSettingsComment(content: string): { body: string; settings: string } {
+    const match = content.match(/\s*(<!--\s*mimi-ocr-settings[\s\S]*?-->)\s*$/);
+    if (!match) return { body: content, settings: '' };
+    return { body: content.slice(0, match.index), settings: match[1] };
+}
+
+/**
  * _paged.md の内容をページ単位に分割し、白紙判定を行う。
  */
 function analyzePages(content: string, threshold: number): PageInfo[] {
@@ -61,6 +71,8 @@ function analyzePages(content: string, threshold: number): PageInfo[] {
             .replace(/### -- Begin Page \d+.*? --/g, '')
             .replace(/### -- End.*? --/g, '')
             .replace(/\[ERROR: OCR Failed.*?\]/g, '')
+            // HTML コメント（設定メタデータや代替読みの印）は本文ではない。
+            .replace(/<!--[\s\S]*?-->/g, '')
             // AI が文字の無いページに書く注記。裏写りだけの面なども白紙として扱う。
             .replace(/\(--!\s*文字なし\s*\)/g, '')
             .trim();
@@ -161,6 +173,7 @@ async function main() {
         const absPath = path.resolve(inputPath);
         if (!fs.existsSync(absPath)) {
             console.error(`[エラー] ファイルが見つかりません: ${absPath}`);
+            process.exitCode = 1;
             continue;
         }
 
@@ -175,6 +188,7 @@ async function main() {
                 mdPath = findPagedMd(absPath);
             } catch (err) {
                 console.error(`[エラー] ${err.message}`);
+                process.exitCode = 1;
                 continue;
             }
         } else if (ext === '.md') {
@@ -183,10 +197,12 @@ async function main() {
             pdfPath = path.join(dir, `${pdfBase}.pdf`);
             if (!fs.existsSync(pdfPath)) {
                 console.error(`[エラー] 対応するPDFが見つかりません: ${pdfPath}`);
+                process.exitCode = 1;
                 continue;
             }
         } else {
             console.error(`[エラー] PDF または _paged.md ファイルを指定してください: ${absPath}`);
+            process.exitCode = 1;
             continue;
         }
 
@@ -195,11 +211,12 @@ async function main() {
         console.log(`[情報] 白紙判定しきい値: ${threshold} 文字以下`);
 
         // OCR結果を解析
-        const mdContent = fs.readFileSync(mdPath, 'utf-8');
+        const { body: mdContent, settings: settingsComment } = splitSettingsComment(fs.readFileSync(mdPath, 'utf-8'));
         const pages = analyzePages(mdContent, threshold);
 
         if (pages.length === 0) {
             console.error('[エラー] ページマーカーが見つかりません。OCR結果を確認してください。');
+            process.exitCode = 1;
             continue;
         }
 
@@ -217,12 +234,12 @@ async function main() {
         console.log(`[情報] 残りページ: ${keptPages.length} ページ`);
 
         // 出力ファイル名
-        const baseName = path.basename(pdfPath, '.pdf');
+        const baseName = path.basename(pdfPath, path.extname(pdfPath));
         const outMdPath = path.join(dir, `${baseName}_noblank_paged.md`);
         const outPdfPath = path.join(dir, `${baseName}_noblank.pdf`);
 
         // Markdown 出力
-        const filteredMd = buildFilteredMarkdown(pages);
+        const filteredMd = buildFilteredMarkdown(pages) + (settingsComment ? `\n${settingsComment}\n` : '');
         fs.writeFileSync(outMdPath, filteredMd, 'utf-8');
         console.log(`[出力] ${path.basename(outMdPath)}`);
 
@@ -235,7 +252,14 @@ async function main() {
         console.log(`[完了] ${blankPages.length} ページ除去 → ${keptPages.length} ページ`);
     }
 
-    console.log("\nすべての処理が完了しました。");
+    console.log(process.exitCode ? "\n処理が終わりました（失敗があります）。" : "\nすべての処理が完了しました。");
 }
 
-main();
+if (require.main === module) {
+    main().catch(err => {
+        console.error(`[エラー] ${err?.message || err}`);
+        process.exitCode = 1;
+    });
+}
+
+module.exports = { analyzePages, buildFilteredMarkdown, splitSettingsComment };

@@ -28,7 +28,7 @@
 
 ## 開発チーム運用
 
-- リポジトリ全体の作業ルールは [AGENTS.md](../AGENTS.md) にあります。
+- リポジトリ全体の作業ルール（AI エージェント向けの `AGENTS.md`）は git の管理外で、開発する人の手元にだけ置きます。リポジトリには入っていません。
 - 仮想開発チームの役割定義は [docs/agents](./agents/README.md) にあります。
 - リリース前確認は [RELEASE_CHECKLIST.md](../RELEASE_CHECKLIST.md) を使います。
 

@@ -39,7 +39,7 @@
  * - `--skip_formatted_rename` : 既に自動改名形式のファイルは再改名しません。
  *
  * 使い方:
- *   node src/ocr.js <入力パス...> [--target houhi|general] [オプション...]
+ *   node dist/src/ocr.js <入力パス...> [--target houhi|general] [オプション...]
  */
 const fs = require('fs');
 const path = require('path');
@@ -130,6 +130,15 @@ const NDLOCR_ONLY_PDF_MESSAGE = 'ndlocr のみ（無料）で読めるのは PDF
 
 // ---- メイン処理 ----
 
+// ページ番号の指定。数字でない値を NaN のまま進めると、何も処理せずに成功で終わってしまう。
+function parsePageNumber(value, flag) {
+    const pageNumber = Number(value);
+    if (!Number.isInteger(pageNumber) || pageNumber < 1) {
+        throw new Error(`${flag} には 1 以上の整数を指定してください: ${value}`);
+    }
+    return pageNumber;
+}
+
 async function main() {
     const args = process.argv.slice(2);
     const config = loadConfig() || {};
@@ -170,8 +179,8 @@ async function main() {
         else if (args[i] === "--context-file-text") contextText = compactTextParts(contextText, readOptionalTextFile(args[++i], 'OCRコンテキストファイル'));
         else if (args[i].startsWith("--context-file-text=")) contextText = compactTextParts(contextText, readOptionalTextFile(args[i].slice("--context-file-text=".length), 'OCRコンテキストファイル'));
         else if (args[i] === "--batch_size") batchSize = parsePositiveInt(args[++i], batchSize);
-        else if (args[i] === "--start_page") startPage = parseInt(args[++i]);
-        else if (args[i] === "--end_page") endPage = parseInt(args[++i]);
+        else if (args[i] === "--start_page") startPage = parsePageNumber(args[++i], '--start_page');
+        else if (args[i] === "--end_page") endPage = parsePageNumber(args[++i], '--end_page');
         else if (args[i] === "--show_prompt") showPrompt = true;
         else if (args[i] === "--ai") aiProvider = normalizeProvider(args[++i]);
         else if (args[i] === "--model") aiModelOverride = String(args[++i] || '').trim();
@@ -382,6 +391,8 @@ async function main() {
         const files = fs.readdirSync(absPath)
             .filter(f => {
                 const ext = f.toLowerCase();
+                // 前の実行で作った「検索できる PDF」は、OCR の入力にしない。
+                if (ext.endsWith("_検索可能.pdf")) return false;
                 return ext.endsWith(".pdf") || ext.endsWith(".docx") || ext.endsWith(".doc")
                     || ext.endsWith(".odt") || ext.endsWith(".pptx")
                     || ext.endsWith(".png") || ext.endsWith(".jpg") || ext.endsWith(".jpeg")

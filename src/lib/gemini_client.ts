@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { ApiKeyChain, resolveProviderApiKeys } = require('./api_keys');
 
 const DEFAULT_GEMINI_CHAT_MODELS = [
     'gemini-3.1-flash-lite',
@@ -14,6 +15,7 @@ const RECOMMENDED_GEMINI_FALLBACK_MODELS = [
 ];
 const providerModelOverrides = new Map<string, string>();
 
+// app.defaults.json が見つからないときの標準値。app.defaults.json と同じ値にしておく。
 const FALLBACK_APP_DEFAULTS = {
     providers: {
         gemini: {
@@ -21,15 +23,15 @@ const FALLBACK_APP_DEFAULTS = {
             chatModels: DEFAULT_GEMINI_CHAT_MODELS,
             transcriptionModel: 'gemini-3.5-transcribe'
         },
-        openai: { chatModel: 'gpt-4o', transcriptionModel: 'gpt-4o-transcribe-diarize' },
-        claude: { chatModel: 'claude-opus-4-8' }
+        openai: { chatModel: 'gpt-6-astra', transcriptionModel: 'gpt-transcribe' },
+        claude: { chatModel: 'claude-sonnet-5' }
     },
     ocr: {
         provider: 'gemini',
-        target: 'general',
+        target: 'auto',
         mode: 'sync',
         batchSize: 4,
-        ndlocr: 'pre',
+        ndlocr: 'hint',
         preferPdfText: false,
         autoRename: false,
         skipFormattedRename: false
@@ -109,12 +111,19 @@ function findAppDefaultsPath() {
     return findUpFile('app.defaults.json');
 }
 
+// JSON.parse の SyntaxError は、誤りの前後の本文（"apiKey": AIza… など）を文に含める。
+// 設定ファイルにはキーが入るので、その抜粋を落としてから出す。
+function safeJsonErrorMessage(err) {
+    const message = String(err?.message || err || '');
+    return message.replace(/\.\.\.[\s\S]*\.\.\./g, '…').replace(/\s+/g, ' ').trim();
+}
+
 function readJsonFile(filePath) {
     try {
         const content = fs.readFileSync(filePath, 'utf-8');
         return JSON.parse(content);
     } catch (err) {
-        console.error(`Config load error: ${err}`);
+        console.error(`Config load error: ${path.basename(filePath)}: ${safeJsonErrorMessage(err)}`);
         return null;
     }
 }
@@ -304,22 +313,30 @@ function getToolConfig(toolName) {
     return config.tools[toolName] || null;
 }
 
+// provider ごとのキーの並び（予備つき）。1つの実行の中では同じ並びを使い回し、
+// 使えなくなったキーから次へ進んだ位置を覚えておく（lib/api_keys.ts）。
+// 設定のキーが変わったとき（試験や GUI の設定保存の後）は作り直す。
+const apiKeyChains = new Map<string, { signature: string, chain: any }>();
+
+function getApiKeyChain(providerName) {
+    const provider = String(providerName || '').trim().toLowerCase();
+    const keys = resolveProviderApiKeys(provider, getProviderConfig(provider));
+    const signature = keys.join('\n');
+    const cached = apiKeyChains.get(provider);
+    if (cached && cached.signature === signature) return cached.chain;
+    const chain = new ApiKeyChain(provider, keys);
+    apiKeyChains.set(provider, { signature, chain });
+    return chain;
+}
+
+// Gemini の今のキー（予備へ替わっていれば、その予備）。
 function getApiKey() {
-    const gemini = getProviderConfig('gemini');
-    if (gemini?.apiKey) {
-        return gemini.apiKey;
-    }
-    return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+    return getApiKeyChain('gemini').current;
 }
 
 // AI の provider のキーがあるか（無料の道＝ndlocr のみへ切り替える判断に使う）。
 function hasProviderApiKey(provider) {
-    if (provider === 'gemini') return Boolean(getApiKey());
-    const config = getProviderConfig(provider);
-    if (config?.apiKey) return true;
-    if (provider === 'openai') return Boolean(process.env.OPENAI_API_KEY);
-    if (provider === 'claude') return Boolean(process.env.ANTHROPIC_API_KEY);
-    return false;
+    return getApiKeyChain(provider).size > 0;
 }
 
 function getGeminiChatModel() {
@@ -344,6 +361,7 @@ module.exports = {
     getConfiguredGeminiChatModels,
     getToolConfig,
     getApiKey,
+    getApiKeyChain,
     hasProviderApiKey,
     getGeminiChatModel
 };

@@ -2,22 +2,21 @@
 
 OCR 品質、処理時間、API 費用、失敗からの復旧性を比較するための評価ベンチです。
 
-## 推奨構成
+## 構成
 
 ```text
 benchmark/
-  datasets/
-    municipal-documents/
-    court-records/
-    old-books/
-    vertical-text/
-    tables/
-    handwritten/
-    bad-scan/
-    split-scan/
-    audio/
-  results/
+  bench.py       文字の層が正確な PDF を正解にして、設定ごとの読みを採点する（fetch / prepare / run / score / detail）
+  corpus/
+    corpus.json  公開できる正解の一覧（裁判所サイトの判決 PDF の URL と、合成書面の作り方）
+    *.md         合成書面の元（架空の事件。houhi で PDF にする）
+  results/       比較結果の要約（日付つきの .md）
+  work/          作業フォルダ（git 管理外。正解・スキャン相当の PDF・読み取り結果を置く）
 ```
+
+使い方は `bench.py` の先頭の説明にあります。作業フォルダは `benchmark/work/` のほか、好きな場所を指定できます。
+
+自治体文書、古書、縦書き、手書き、分割スキャン、音声などのデータセットは、まだ入っていません。追加するときは `corpus/` に、公開できる正解だけを載せます。
 
 ## 記録すること
 

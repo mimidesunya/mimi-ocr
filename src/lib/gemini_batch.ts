@@ -1,5 +1,8 @@
 const { GoogleGenAI } = require("@google/genai");
-const { getApiKey } = require("./gemini_client");
+const { getApiKeyChain } = require("./gemini_client");
+const { withApiKeyFallback } = require("./api_keys");
+const { fingerprintRequests, storedBatchMatches } = require("./batch_state");
+const { formatTime } = require("./format_time");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
@@ -7,14 +10,45 @@ const { Readable } = require("stream");
 const readline = require("readline");
 
 class GeminiBatchProcessor {
-  apiKey;
-  ai;
+  keys;
+  clients = new Map();
 
   constructor() {
-    const apiKey = getApiKey();
-    if (!apiKey) throw new Error("API Key not found");
-    this.apiKey = apiKey;
-    this.ai = new GoogleGenAI({ apiKey: this.apiKey });
+    this.keys = getApiKeyChain("gemini");
+    if (this.keys.size === 0) throw new Error("API Key not found");
+  }
+
+  // キーごとのクライアント。予備のキーへ替わったら、そのキーのクライアントを作る。
+  clientFor(apiKey) {
+    let client = this.clients.get(apiKey);
+    if (!client) {
+      client = new GoogleGenAI({ apiKey });
+      this.clients.set(apiKey, client);
+    }
+    return client;
+  }
+
+  get apiKey() {
+    return this.keys.current;
+  }
+
+  get ai() {
+    return this.clientFor(this.keys.current);
+  }
+
+  // 保存済みのバッチジョブを、作ったキーで取り直す。予備へ替わった後に作ったジョブは
+  // 先頭のキーでは見えないので、持っているキーを順に試す。
+  async findStoredJob(jobName) {
+    let lastError = null;
+    for (const apiKey of this.keys.keys) {
+      try {
+        const job = await this.clientFor(apiKey).batches.get({ name: jobName });
+        return { job, apiKey };
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw lastError || new Error("API Key not found");
   }
 
   /**
@@ -33,10 +67,10 @@ class GeminiBatchProcessor {
       for (let attempt = 0; attempt < maxRetries; attempt++) {
         try {
           console.log(`[同期] リクエスト ${i + 1}/${requests.length} 送信中...${attempt > 0 ? ` (リトライ ${attempt}/${maxRetries - 1})` : ''}`);
-          const response = await this.ai.models.generateContent({
+          const response = await withApiKeyFallback(this.keys, (apiKey) => this.clientFor(apiKey).models.generateContent({
             model: modelId,
             contents: req.contents,
-          });
+          }));
 
           results.push({
             key: `request-${i + 1}`,
@@ -71,7 +105,7 @@ class GeminiBatchProcessor {
         const remain = Math.max(0, (progressState.total || requests.length) - completedCount);
         const eta = avg > 0 ? avg * remain : 0;
         console.log(
-          `[同期] 進捗: ${completedCount}/${progressState.total || requests.length} | 経過: ${this.formatTime(elapsed)} | 残り(予想): ${this.formatTime(eta)}`
+          `[同期] 進捗: ${completedCount}/${progressState.total || requests.length} | 経過: ${formatTime(elapsed)} | 残り(予想): ${formatTime(eta)}`
         );
       }
     }
@@ -100,14 +134,17 @@ class GeminiBatchProcessor {
       );
     }
 
-    const job = await this.ai.batches.create({
-      model: modelId,
-      src: normalized,
-      config: { displayName },
-    });
+    const { job, apiKey } = await withApiKeyFallback(this.keys, async (apiKey) => ({
+      apiKey,
+      job: await this.clientFor(apiKey).batches.create({
+        model: modelId,
+        src: normalized,
+        config: { displayName },
+      }),
+    }));
 
     console.log(`[バッチ] ジョブ作成: ${job.name}`);
-    return await this.waitForCompletion(job.name, progressState);
+    return await this.waitForCompletion(job.name, progressState, 30000, apiKey);
   }
 
   /**
@@ -123,13 +160,20 @@ class GeminiBatchProcessor {
     persistencePath = null
   ) {
     let jobName;
+    let jobApiKey = this.apiKey;
+    const requestFingerprint = fingerprintRequests(requests);
 
     // 1) Resume if possible
     if (persistencePath && fs.existsSync(persistencePath)) {
       try {
         const stored = JSON.parse(fs.readFileSync(persistencePath, "utf8"));
-        if (stored && stored.jobName) {
-          const job = await this.ai.batches.get({ name: stored.jobName });
+        if (stored && stored.jobName && !storedBatchMatches(stored, { model: modelId, requestCount: requests.length, requestFingerprint })) {
+          // 頁の範囲・まとめる頁数・モデルを変えて再実行すると、前のジョブの結果は今のリクエストと
+          // 番号がずれる。そのまま当てはめると、別の頁の本文が入る。
+          console.log(`[バッチ] 保存済みジョブは今回のリクエストと内容が違うので使いません。新規作成します。`);
+        } else if (stored && stored.jobName) {
+          const found = await this.findStoredJob(stored.jobName);
+          const job = found.job;
           const terminal = new Set([
             "JOB_STATE_SUCCEEDED",
             "JOB_STATE_FAILED",
@@ -140,6 +184,7 @@ class GeminiBatchProcessor {
           if (!terminal.has(job.state) || job.state === "JOB_STATE_SUCCEEDED") {
             console.log(`[バッチ] 保存済みジョブを再開: ${stored.jobName} (State: ${job.state})`);
             jobName = stored.jobName;
+            jobApiKey = found.apiKey;
           } else {
             console.log(`[バッチ] 保存済みジョブは終端状態: ${job.state}。新規作成します。`);
           }
@@ -171,20 +216,26 @@ class GeminiBatchProcessor {
         await this.writeJsonlFile(tempFilePath, jsonlLines);
 
         console.log("[バッチ] JSONLファイルをアップロード中...");
-        const uploadedFile = await this.ai.files.upload({
-          file: tempFilePath,
-          config: { mimeType: "jsonl" }, // official example
+        // アップロードしたファイルはキーの持ち主のものなので、キーを替えるときはアップロードからやり直す。
+        const created = await withApiKeyFallback(this.keys, async (apiKey) => {
+          const ai = this.clientFor(apiKey);
+          const uploadedFile = await ai.files.upload({
+            file: tempFilePath,
+            config: { mimeType: "jsonl" }, // official example
+          });
+
+          console.log(`[バッチ] アップロード完了: ${uploadedFile.name}`);
+
+          const job = await ai.batches.create({
+            model: modelId,
+            src: uploadedFile.name,
+            config: { displayName },
+          });
+          return { job, apiKey };
         });
 
-        console.log(`[バッチ] アップロード完了: ${uploadedFile.name}`);
-
-        const job = await this.ai.batches.create({
-          model: modelId,
-          src: uploadedFile.name,
-          config: { displayName },
-        });
-
-        jobName = job.name;
+        jobName = created.job.name;
+        jobApiKey = created.apiKey;
         console.log(`[バッチ] 新規ジョブ作成: ${jobName}`);
 
         if (persistencePath) {
@@ -195,6 +246,7 @@ class GeminiBatchProcessor {
                 jobName,
                 modelId,
                 requestCount: requests.length,
+                requestFingerprint,
                 createdAt: new Date().toISOString(),
               },
               null,
@@ -211,7 +263,7 @@ class GeminiBatchProcessor {
     }
 
     // 3) Wait / Retrieve
-    const results = await this.waitForCompletion(jobName, progressState);
+    const results = await this.waitForCompletion(jobName, progressState, 30000, jobApiKey);
 
     // 4) Success cleanup: persistence only (job is intentionally NOT deleted)
     if (persistencePath && fs.existsSync(persistencePath)) {
@@ -246,7 +298,9 @@ class GeminiBatchProcessor {
     return results;
   }
 
-  async waitForCompletion(jobName, progressState, pollMs = 30000) {
+  // apiKey はジョブを作ったキー。監視と結果の取得は、途中でキーが替わってもこのキーで行う。
+  async waitForCompletion(jobName, progressState, pollMs = 30000, apiKey = this.apiKey) {
+    const ai = this.clientFor(apiKey);
     const completedStates = new Set([
       "JOB_STATE_SUCCEEDED",
       "JOB_STATE_FAILED",
@@ -258,13 +312,13 @@ class GeminiBatchProcessor {
     const maxNoProgressMs = Number(process.env.GEMINI_BATCH_MAX_NO_PROGRESS_MS || 20 * 60 * 1000);
     const startedAt = Date.now();
 
-    let cur = await this.ai.batches.get({ name: jobName });
+    let cur = await ai.batches.get({ name: jobName });
     let lastState = cur.state;
     let lastCompleted = this.getCompletedCount(cur);
     let lastProgressAt = Date.now();
 
     console.log(
-      `[バッチ] 監視開始: job=${jobName} | 最大待機=${this.formatTime(maxWaitMs)} | 進捗停滞上限=${this.formatTime(maxNoProgressMs)}`
+      `[バッチ] 監視開始: job=${jobName} | 最大待機=${formatTime(maxWaitMs)} | 進捗停滞上限=${formatTime(maxNoProgressMs)}`
     );
 
     while (!completedStates.has(cur.state)) {
@@ -274,19 +328,19 @@ class GeminiBatchProcessor {
 
       if (elapsed > maxWaitMs) {
         throw new Error(
-          `バッチ待機がタイムアウトしました (${this.formatTime(elapsed)} > ${this.formatTime(maxWaitMs)}) / state=${cur.state} / job=${jobName}`
+          `バッチ待機がタイムアウトしました (${formatTime(elapsed)} > ${formatTime(maxWaitMs)}) / state=${cur.state} / job=${jobName}`
         );
       }
 
       if (stalled > maxNoProgressMs) {
         throw new Error(
-          `バッチ進捗が停滞しました (${this.formatTime(stalled)} > ${this.formatTime(maxNoProgressMs)}) / state=${cur.state} / job=${jobName}`
+          `バッチ進捗が停滞しました (${formatTime(stalled)} > ${formatTime(maxNoProgressMs)}) / state=${cur.state} / job=${jobName}`
         );
       }
 
       this.logProgress(cur, progressState);
       await new Promise((r) => setTimeout(r, pollMs));
-      cur = await this.ai.batches.get({ name: cur.name });
+      cur = await ai.batches.get({ name: cur.name });
 
       const completed = this.getCompletedCount(cur);
       const progressed = completed !== null && (lastCompleted === null || completed > lastCompleted);
@@ -325,7 +379,7 @@ class GeminiBatchProcessor {
     if (responsesFileName) {
       // 1) Prefer SDK download
       try {
-        const buf = await this.ai.files.download({ file: responsesFileName });
+        const buf = await ai.files.download({ file: responsesFileName });
         // Buffer -> stream lines
         const stream = Readable.from(buf.toString("utf-8"));
         return await this.parseJsonlStream(stream);
@@ -334,7 +388,7 @@ class GeminiBatchProcessor {
         // REST example: https://generativelanguage.googleapis.com/download/v1beta/$responses_file_name:download?alt=media
         const url = `https://generativelanguage.googleapis.com/download/v1beta/${responsesFileName}:download?alt=media`;
         const res = await fetch(url, {
-          headers: { "x-goog-api-key": this.apiKey },
+          headers: { "x-goog-api-key": apiKey },
         });
         if (!res.ok) {
           const t = await res.text().catch(() => "");
@@ -389,9 +443,9 @@ class GeminiBatchProcessor {
       const remain = tot > 0 ? Math.max(0, tot - done) : 0;
       const eta = avg > 0 ? avg * remain : 0;
 
-      let msg = `[バッチ] ステータス: ${cur.state} | 経過: ${this.formatTime(elapsed)}`;
+      let msg = `[バッチ] ステータス: ${cur.state} | 経過: ${formatTime(elapsed)}`;
       if (tot > 0) msg += ` | 進捗: ${done}/${tot}`;
-      if (eta > 0) msg += ` | 残り(予想): ${this.formatTime(eta)}`;
+      if (eta > 0) msg += ` | 残り(予想): ${formatTime(eta)}`;
       console.log(msg);
     } else {
       console.log(`[バッチ] ステータス: ${cur.state} (${Math.floor(30000 / 1000)}秒待機...)`);
@@ -458,14 +512,6 @@ class GeminiBatchProcessor {
       }
     }
     return out;
-  }
-
-  formatTime(ms) {
-    if (isNaN(ms) || ms < 0) return "00:00:00";
-    const seconds = Math.floor((ms / 1000) % 60);
-    const minutes = Math.floor((ms / (1000 * 60)) % 60);
-    const hours = Math.floor(ms / (1000 * 60 * 60));
-    return [hours, minutes, seconds].map((v) => String(v).padStart(2, "0")).join(":");
   }
 }
 

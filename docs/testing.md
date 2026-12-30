@@ -2,11 +2,22 @@
 
 MIMI OCR のテストは、単体テストだけではなく、実務文書で壊れないことを確認する fixture / golden / benchmark を中心に組み立てます。
 
+## 自動テスト
+
+```powershell
+npm test
+```
+
+ビルドのあと、`package.json` の `test` に並べた `tests/*.test.js` を `node --test` で実行します。テストは `dist/` のビルド結果を読むので、ソースを直したら `npm test`（か `npm run build`）からやり直します。
+
 ## ディレクトリ
+
+今あるのは、`tests/` 直下の `*.test.js` と、置き場の説明（`tests/fixtures/README.md`、`tests/golden/README.md`）だけです。fixture と golden の実ファイルはまだ入っていません。機密性を確認してから、次の構成で追加します。
 
 ```text
 tests/
-  fixtures/
+  *.test.js        自動テスト（npm test）
+  fixtures/        入力ファイルの置き場（今は README.md だけ）
     pdf/
     docx/
     odt/
@@ -14,7 +25,8 @@ tests/
     audio/
     scanned/
     broken/
-  golden/
+    split/
+  golden/          期待出力の置き場（今は README.md だけ）
     ocr/
     merge/
     split/
@@ -23,10 +35,7 @@ tests/
     stitch/
     transcribe/
     auto-rename/
-  reports/
 ```
-
-現時点では `tests/fixtures/README.md` と `tests/golden/README.md` を入口にし、実 fixture は機密性を確認してから追加します。
 
 ## Fixture ルール
 
@@ -43,17 +52,19 @@ tests/
 
 ## 標準スモーク
 
-```powershell
+サンプルのファイルはリポジトリに入っていないので、手元のファイル（合成・公開・墨消し済みのもの）のパスに置き換えて実行します。
+
+```text
 npm run build
-npm run ocr -- .\tests\fixtures\pdf\sample.pdf
-npm run merge -- .\tests\fixtures\golden-source\sample_paged.md
-npm run pdf-pages -- --pages 1-2 .\tests\fixtures\pdf\sample.pdf
-npm run deblank -- .\tests\fixtures\pdf\sample.pdf
-npm run stitch -- .\tests\fixtures\scanned\split_scan.pdf
-npm run transcribe -- .\tests\fixtures\audio\meeting.m4a
+npm run ocr -- <PDF>
+npm run merge -- <PDF名>_paged.md
+npm run pdf-pages -- --pages 1-2 <PDF>
+npm run deblank -- <PDF>
+npm run stitch -- <分割スキャンPDF>
+npm run transcribe -- <音声>
 ```
 
-fixture が未配置の環境では、該当コマンドを「未実行」として理由を残します。
+`<PDF名>_paged.md` は、1行目の OCR が同じフォルダに作るファイルです。サンプルを用意できない環境では、該当コマンドを「未実行」として理由を残します。
 
 ## 重点回帰
 

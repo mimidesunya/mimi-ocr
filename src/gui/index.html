@@ -626,6 +626,43 @@
             align-items: center;
         }
 
+        /* APIキーの一覧（api_key_list.ts）。上から順に使う。 */
+        .api-key-label { align-self: start; padding-top: 8px; }
+
+        .api-key-list,
+        .api-key-rows {
+            display: grid;
+            gap: 6px;
+            min-width: 0;
+        }
+
+        .api-key-row {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            gap: 6px;
+            align-items: center;
+        }
+
+        .api-key-list.is-multiple .api-key-row { grid-template-columns: 66px minmax(0, 1fr) 40px auto; }
+
+        .api-key-rank {
+            color: var(--secondary-text-color);
+            font-size: 0.72rem;
+            white-space: nowrap;
+        }
+
+        .api-key-row:first-child .api-key-rank { color: var(--accent-color); font-weight: 600; }
+
+        .api-key-tail {
+            color: var(--secondary-text-color);
+            font-family: Consolas, monospace;
+            font-size: 0.72rem;
+        }
+
+        .api-key-actions { display: flex; gap: 4px; }
+        .api-key-add { justify-self: start; }
+        .api-key-actions button:disabled { opacity: 0.3; cursor: default; }
+
         .settings-warning {
             margin: 8px 0 4px;
             padding: 8px 10px;
@@ -1055,40 +1092,32 @@
                         <div class="settings-grid">
                             <div class="settings-note">保存先: <span class="settings-path" id="configPathLabel"></span></div>
                             <div class="settings-note settings-intro">はじめての方へ: 下の3つのAIサービスから<strong>使いたいものを1つ選び</strong>、そのAPIキーだけ入力してください（複数登録しても構いません）。APIキーの取り方が分からない場合は、上の「APIキーの取り方」タブを見てください。モデル名や下の「詳細設定」は、通常は初期値のままで問題ありません。</div>
+                            <div class="settings-note">APIキーは「キーを追加」で予備も登録できます。上のキーから順に使い、クレジット切れや無効で使えなくなったら次のキーに替えて続けます。順番は ▲▼ で入れ替えられます。</div>
 
                             <div class="settings-section-title">Gemini</div>
-                            <label class="option-label" for="cfgGeminiApiKey">APIキー</label>
-                            <div class="settings-inline">
-                                <input class="settings-input" id="cfgGeminiApiKey" type="text" autocomplete="off" spellcheck="false" placeholder="AIza...">
-                                <button class="context-browse-btn" type="button" data-paste-target="cfgGeminiApiKey" title="クリップボードから貼り付け">📋 貼り付け</button>
-                            </div>
+                            <span class="option-label api-key-label">APIキー</span>
+                            <div id="cfgGeminiApiKeys" role="group" aria-label="Gemini のAPIキー" data-placeholder="AIza..."></div>
                             <label class="option-label" for="cfgGeminiChatModel1">OCRモデル1（最優先）</label>
                             <input class="settings-input" id="cfgGeminiChatModel1" type="text" list="geminiChatModelOptions" placeholder="gemini-3.1-flash-lite">
                             <label class="option-label" for="cfgGeminiChatModel2">OCRモデル2（失敗時）</label>
-                            <input class="settings-input" id="cfgGeminiChatModel2" type="text" list="geminiChatModelOptions" placeholder="gemini-3.5-flash-lite">
+                            <input class="settings-input" id="cfgGeminiChatModel2" type="text" list="geminiChatModelOptions" placeholder="gemini-3-flash-preview">
                             <label class="option-label" for="cfgGeminiChatModel3">OCRモデル3（最終候補）</label>
-                            <input class="settings-input" id="cfgGeminiChatModel3" type="text" list="geminiChatModelOptions" placeholder="gemini-3.6-flash">
+                            <input class="settings-input" id="cfgGeminiChatModel3" type="text" list="geminiChatModelOptions" placeholder="gemini-3.8-flash">
                             <div class="settings-note">通信エラー・空応答・形式不備では、未解決ページだけを次のモデルへ送ります。明示的な安全停止は別モデルへ自動送信しません。</div>
                             <label class="option-label" for="cfgGeminiTranscriptionModel">音声モデル</label>
                             <input class="settings-input" id="cfgGeminiTranscriptionModel" type="text" list="geminiTranscriptionModelOptions" placeholder="gemini-3.5-transcribe">
 
                             <div class="settings-section-title">OpenAI</div>
-                            <label class="option-label" for="cfgOpenaiApiKey">APIキー</label>
-                            <div class="settings-inline">
-                                <input class="settings-input" id="cfgOpenaiApiKey" type="text" autocomplete="off" spellcheck="false" placeholder="sk-...">
-                                <button class="context-browse-btn" type="button" data-paste-target="cfgOpenaiApiKey" title="クリップボードから貼り付け">📋 貼り付け</button>
-                            </div>
+                            <span class="option-label api-key-label">APIキー</span>
+                            <div id="cfgOpenaiApiKeys" role="group" aria-label="OpenAI のAPIキー" data-placeholder="sk-..."></div>
                             <label class="option-label" for="cfgOpenaiChatModel">OCRモデル</label>
                             <input class="settings-input" id="cfgOpenaiChatModel" type="text" list="openaiChatModelOptions" placeholder="gpt-4o">
                             <label class="option-label" for="cfgOpenaiTranscriptionModel">音声モデル</label>
                             <input class="settings-input" id="cfgOpenaiTranscriptionModel" type="text" list="openaiTranscriptionModelOptions" placeholder="gpt-4o-transcribe-diarize">
 
                             <div class="settings-section-title">Claude</div>
-                            <label class="option-label" for="cfgClaudeApiKey">APIキー</label>
-                            <div class="settings-inline">
-                                <input class="settings-input" id="cfgClaudeApiKey" type="text" autocomplete="off" spellcheck="false" placeholder="sk-ant-...">
-                                <button class="context-browse-btn" type="button" data-paste-target="cfgClaudeApiKey" title="クリップボードから貼り付け">📋 貼り付け</button>
-                            </div>
+                            <span class="option-label api-key-label">APIキー</span>
+                            <div id="cfgClaudeApiKeys" role="group" aria-label="Claude のAPIキー" data-placeholder="sk-ant-..."></div>
                             <label class="option-label" for="cfgClaudeChatModel">OCRモデル</label>
                             <input class="settings-input" id="cfgClaudeChatModel" type="text" list="claudeChatModelOptions" placeholder="claude-opus-4-8">
 
@@ -1223,6 +1252,7 @@
         window.exports = window.exports || {};
     </script>
     <script src="audio_model_state.js"></script>
+    <script src="api_key_list.js"></script>
     <script src="renderer.js"></script>
 </body>
 

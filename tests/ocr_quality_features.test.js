@@ -240,3 +240,28 @@ test('CLI without any API key reads with ndlocr-lite only (the free path)', asyn
         fs.rmSync(tempDir, { recursive: true, force: true });
     }
 });
+
+test('output limit: the page cut by MAX_TOKENS is found, a response ending on an End marker has none', () => {
+    const { isOutputLimitStop, findOutputLimitCutPage } = require('../dist/src/lib/ai_ocr.js');
+
+    assert.equal(isOutputLimitStop({ candidates: [{ finishReason: 'MAX_TOKENS' }] }), true);
+    assert.equal(isOutputLimitStop({ candidates: [{ finishReason: 'STOP' }] }), false);
+    assert.equal(isOutputLimitStop(null), false);
+
+    const cut = '### -- Begin Page 1 --\n一頁目。\n### -- End --\n\n### -- Begin Page 2 --\n二頁目の途中で切れ';
+    assert.equal(findOutputLimitCutPage(cut, [7, 8]), 8);
+
+    const whole = '### -- Begin Page 1 --\n一頁目。\n### -- End (Printed Page 1) --\n';
+    assert.equal(findOutputLimitCutPage(whole, [7]), null);
+    assert.equal(findOutputLimitCutPage('', []), null);
+});
+
+test('runaway: redaction bars, leaders and rules are not runaways until 300 characters', () => {
+    assert.equal(detectRunaway('氏名 ' + '■'.repeat(40) + ' 住所 ' + '■'.repeat(120)), null);
+    assert.equal(detectRunaway('第1 請求の趣旨' + '…'.repeat(40) + '1\n第2 請求の原因' + '・'.repeat(60) + '3'), null);
+    assert.equal(detectRunaway('表題\n' + '-'.repeat(80) + '\n本文\n' + '＿'.repeat(50)), null);
+    assert.equal(detectRunaway('左' + ' '.repeat(400) + '右'), null);
+    assert.match(detectRunaway('■'.repeat(300)), /同じ字「■」/);
+    // 1字の連なりの後ろにある本当の繰り返しは見落とさない。
+    assert.match(detectRunaway('■'.repeat(40) + '\n' + '以下同様。'.repeat(16)), /同じ句「以下同様。」/);
+});

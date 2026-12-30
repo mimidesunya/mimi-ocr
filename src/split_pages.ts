@@ -30,6 +30,41 @@ interface SplitEntry {
 }
 
 /**
+ * 分割定義のファイル名を、出力に使える名前へ整える。
+ *
+ * 定義は AI が作った JSON のこともあるので、そのまま path.join すると
+ * 別のフォルダへ書いたり（..\ や絶対パス）、元の PDF・Markdown や他の出力を上書きしたりする。
+ * フォルダの部分と使えない字を落とし、拡張子を除いた名前（stem）にそろえ、
+ * 同じ名前と入力ファイルの名前は _2、_3 … を付けてずらす。
+ */
+function normalizeSplitEntries(entries: SplitEntry[], reservedNames: string[] = []): SplitEntry[] {
+    const used = new Set(reservedNames.map(name => stemOf(name).toLowerCase()));
+    return entries.map((entry, index) => {
+        const base = String(entry.filename || '').replace(/\\/g, '/').split('/').pop() || '';
+        let stem = stemOf(base)
+            .replace(/[<>:"|?*\u0000-\u001f]/g, '_')
+            .replace(/[. ]+$/, '')
+            .trim();
+        if (!stem || /^\.+$/.test(stem)) stem = `split_${index + 1}`;
+
+        let unique = stem;
+        for (let n = 2; used.has(unique.toLowerCase()); n++) {
+            unique = `${stem}_${n}`;
+        }
+        used.add(unique.toLowerCase());
+        if (`${unique}.md` !== entry.filename) {
+            console.warn(`[注意] 出力名を変えました: ${entry.filename} → ${unique}.md`);
+        }
+        return { ...entry, filename: `${unique}.md` };
+    });
+}
+
+// 拡張子（.md・.pdf）を除いた名前
+function stemOf(fileName: string): string {
+    return String(fileName || '').replace(/\.(md|pdf)$/i, '');
+}
+
+/**
  * 入力ファイルから対応する _paged.md のパスを返す。
  * .md ならそのまま、PDF なら同ディレクトリの _paged.md を探す。
  */
@@ -170,7 +205,7 @@ async function splitPdf(pdfFilePath: string, splitEntries: SplitEntry[]): Promis
 
     let successCount = 0;
     for (const entry of splitEntries) {
-        const pdfFilename = entry.filename.replace(/\.md$/, '.pdf');
+        const pdfFilename = `${stemOf(entry.filename)}.pdf`;
 
         // ページ範囲のバリデーション
         if (entry.start_page > totalPages) {
@@ -249,11 +284,13 @@ async function main() {
         splitEntries = JSON.parse(jsonContent);
     } catch (err) {
         console.error(`[エラー] JSONファイルの読み込みに失敗しました: ${err.message}`);
+        process.exitCode = 1;
         return;
     }
 
     if (!Array.isArray(splitEntries) || splitEntries.length === 0) {
         console.error('[エラー] JSONが空または不正な形式です。');
+        process.exitCode = 1;
         return;
     }
 
@@ -261,10 +298,12 @@ async function main() {
     for (const entry of splitEntries) {
         if (!entry.filename || typeof entry.start_page !== 'number' || typeof entry.end_page !== 'number') {
             console.error(`[エラー] 不正なエントリがあります: ${JSON.stringify(entry)}`);
+            process.exitCode = 1;
             return;
         }
         if (entry.start_page > entry.end_page) {
             console.error(`[エラー] start_page > end_page: ${entry.filename}`);
+            process.exitCode = 1;
             return;
         }
     }
@@ -274,35 +313,61 @@ async function main() {
         const absPath = path.resolve(inputPath);
         if (!fs.existsSync(absPath)) {
             console.error(`[エラー] ファイルが見つかりません: ${absPath}`);
+            process.exitCode = 1;
             continue;
         }
 
-        // Markdown 分割
+        // 出力名は、入力の PDF・Markdown と同じ名前にならないように整える。
+        const pdfPath = findPdf(absPath);
+        let mdPath: string | null = null;
         try {
-            const mdPath = findPagedMd(absPath);
-            console.log(`\n[MD分割] ${path.basename(mdPath)}`);
-            const mdCount = splitMarkdown(mdPath, splitEntries);
-            console.log(`[完了] ${mdCount}/${splitEntries.length} 個のMarkdownを出力`);
+            mdPath = findPagedMd(absPath);
         } catch (err) {
             console.error(`[エラー] MD分割: ${err.message}`);
+            process.exitCode = 1;
+        }
+        const entries = normalizeSplitEntries(
+            splitEntries,
+            [mdPath, pdfPath].filter(Boolean).map(filePath => path.basename(filePath))
+        );
+
+        // Markdown 分割
+        if (mdPath) {
+            try {
+                console.log(`\n[MD分割] ${path.basename(mdPath)}`);
+                const mdCount = splitMarkdown(mdPath, entries);
+                console.log(`[完了] ${mdCount}/${entries.length} 個のMarkdownを出力`);
+                if (mdCount < entries.length) process.exitCode = 1;
+            } catch (err) {
+                console.error(`[エラー] MD分割: ${err.message}`);
+                process.exitCode = 1;
+            }
         }
 
         // PDF 分割
-        const pdfPath = findPdf(absPath);
         if (pdfPath) {
             try {
                 console.log(`\n[PDF分割] ${path.basename(pdfPath)}`);
-                const pdfCount = await splitPdf(pdfPath, splitEntries);
-                console.log(`[完了] ${pdfCount}/${splitEntries.length} 個のPDFを出力`);
+                const pdfCount = await splitPdf(pdfPath, entries);
+                console.log(`[完了] ${pdfCount}/${entries.length} 個のPDFを出力`);
+                if (pdfCount < entries.length) process.exitCode = 1;
             } catch (err) {
                 console.error(`[エラー] PDF分割: ${err.message}`);
+                process.exitCode = 1;
             }
         } else {
             console.log(`[情報] 対応するPDFが見つからないため、Markdownのみ分割しました。`);
         }
     }
 
-    console.log("\nすべての処理が完了しました。");
+    console.log(process.exitCode ? "\n処理が終わりました（失敗があります）。" : "\nすべての処理が完了しました。");
 }
 
-main();
+if (require.main === module) {
+    main().catch(err => {
+        console.error(`[エラー] ${err?.message || err}`);
+        process.exitCode = 1;
+    });
+}
+
+module.exports = { normalizeSplitEntries, splitMarkdown, splitPdf };
