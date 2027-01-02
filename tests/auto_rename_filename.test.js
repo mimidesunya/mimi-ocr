@@ -202,3 +202,77 @@ test('auto rename keeps evidence branch numbers and renames companion outputs', 
     assert.ok(targets.includes('scan_検索可能.pdf -> 甲2-1 2026-03-01_契約書_検索可能.pdf'));
     assert.ok(targets.includes('scan_paged.md -> 甲2-1 2026-03-01_契約書_paged.md'));
 });
+
+test('wareki converts era years to western years, including 元年 and kanji numerals', () => {
+    const { warekiToWesternYear, parseJapaneseNumber } = require('../dist/src/lib/wareki.js');
+
+    assert.equal(warekiToWesternYear('令和', '8'), 2026);
+    assert.equal(warekiToWesternYear('令和', '元'), 2019);
+    assert.equal(warekiToWesternYear('令和', '八'), 2026);
+    assert.equal(warekiToWesternYear('平成', '31'), 2019);
+    assert.equal(warekiToWesternYear('平成', '元'), 1989);
+    assert.equal(warekiToWesternYear('昭和', '64'), 1989);
+    assert.equal(warekiToWesternYear('大正', '15'), 1926);
+    assert.ok(Number.isNaN(warekiToWesternYear('令和', '0')));
+    assert.ok(Number.isNaN(warekiToWesternYear('西暦', '8')));
+
+    assert.equal(parseJapaneseNumber('二十八'), 28);
+    assert.equal(parseJapaneseNumber('十'), 10);
+    assert.equal(parseJapaneseNumber('三十一'), 31);
+    assert.equal(parseJapaneseNumber('二八'), 28);
+    assert.equal(parseJapaneseNumber('１２'), 12);
+});
+
+test('wareki finds era dates in OCR text and skips fiscal years', () => {
+    const { findWarekiDates } = require('../dist/src/lib/wareki.js');
+
+    const found = findWarekiDates('令和８年　７月　２８日\n令和8年度予算\n平成三十一年四月一日\n㋿元年5月');
+    assert.deepEqual(found.map(d => [d.year, d.month, d.day]), [
+        [2026, 7, 28],
+        [2019, 4, 1],
+        [2019, 5, 0],
+    ]);
+});
+
+test('auto rename fixes a misconverted era year from the OCR text (令和8年 became 2036)', () => {
+    const { checkDecisionDateAgainstText } = require('../dist/src/lib/auto_rename.js');
+    const excerpt = '### -- Begin Page 1 --\n# 所属党派証明書\n上記の者は、党員であることを証明する。\n令和8年7月28日\n〒112-0012\n### -- End  --';
+
+    const fixed = checkDecisionDateAgainstText({ date: '2036-07-28', documentType: '証憑', title: '所属党派証明書' }, excerpt);
+    assert.equal(fixed.date, '2026-07-28');
+    assert.equal(fixed.title, '所属党派証明書');
+
+    const monthOnly = checkDecisionDateAgainstText({ date: '2024-07-00', documentType: '証憑', title: 'x' }, excerpt);
+    assert.equal(monthOnly.date, '2026-07-00');
+});
+
+test('auto rename keeps the AI date when it is already consistent or cannot be decided', () => {
+    const { checkDecisionDateAgainstText } = require('../dist/src/lib/auto_rename.js');
+    const keep = (date, excerpt) => checkDecisionDateAgainstText({ date, documentType: 'その他', title: 'x' }, excerpt).date;
+
+    // 正しく換算できている
+    assert.equal(keep('2026-07-28', '令和8年7月28日'), '2026-07-28');
+    // 本文に西暦で書かれた日付を選んでいる
+    assert.equal(keep('2025-03-01', '2025年3月1日発行\n令和8年7月28日'), '2025-03-01');
+    // 和暦が無い
+    assert.equal(keep('2036-07-28', '2036年の計画'), '2036-07-28');
+    // 月日の合う和暦が無い
+    assert.equal(keep('2036-01-15', '令和8年7月28日'), '2036-01-15');
+    // 月日の合う和暦が二つの年にあって決められない
+    assert.equal(keep('2030-04-01', '令和元年4月1日\n令和8年4月1日'), '2030-04-01');
+    // 本文が無い（PDF を直接読ませた場合）
+    assert.equal(keep('2036-07-28', ''), '2036-07-28');
+});
+
+test('auto rename prompt gives the era conversion rule', () => {
+    for (const mode of ['general', 'houhi']) {
+        const prompt = getNamingPrompt(mode, 'scan.pdf');
+        assert.match(prompt, /令和8年＝2026年/);
+        assert.match(prompt, /令和元年＝2019年/);
+    }
+});
+
+test('audio auto rename still converts era dates through the shared helper', () => {
+    assert.equal(getOriginalFilenameDate('令和8年7月28日_会議.m4a'), '2026-07-28');
+    assert.equal(getOriginalFilenameDate('平成元年1月8日.m4a'), '1989-01-08');
+});

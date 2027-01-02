@@ -6,6 +6,7 @@ const { ClaudeOcrProcessor } = require('./claude_client');
 const { OpenAIOcrProcessor } = require('./openai_client');
 const { getGeminiChatModel } = require('./gemini_client');
 const { getPathKey } = require('./shared_options');
+const { reconcileDateWithWareki, buildWarekiConversionNote } = require('./wareki');
 
 const NAMING_FRONT_PAGES = 4;
 const NAMING_BACK_PAGES = 4;
@@ -272,6 +273,7 @@ function getNamingPrompt(namingMode = 'general', sourceFileName = '', scale = nu
     const documentScalePrompt = buildDocumentScalePrompt(scale);
     const documentTypeSizeRules = buildDocumentTypeSizeRules(scale);
     const todayDate = getTodayDateString();
+    const warekiNote = buildWarekiConversionNote();
     if (namingMode === HOUHI_NAMING_MODE) {
         return `
 # ROLE
@@ -286,7 +288,7 @@ ${documentScalePrompt}
 
 1. date
 - 文書を識別するのに最も適切な作成日・発行日・証拠成立日
-- 和暦は西暦に変換
+- 和暦は西暦に変換（${warekiNote}）
 - 形式は必ず YYYY-MM-DD
 - 年しか分からなければ YYYY-00-00
 - 年月まで分かれば YYYY-MM-00
@@ -329,7 +331,7 @@ ${documentScalePrompt}
 
 1. date
 - 文書を識別するのに最も適切な文書日付
-- 和暦は西暦に変換
+- 和暦は西暦に変換（${warekiNote}）
 - 形式は必ず YYYY-MM-DD
 - 年しか分からなければ YYYY-00-00
 - 年月まで分かれば YYYY-MM-00
@@ -437,6 +439,18 @@ function normalizeDecision(raw, namingMode = 'general') {
     const date = normalizeDateValue(raw?.date);
 
     return { date, documentType, title };
+}
+
+/**
+ * AI の決めた日付を本文の和暦で確かめ、年の換算を誤っていたら直す。
+ * 本文（OCR の抜粋）が無いときはそのまま返す。
+ */
+function checkDecisionDateAgainstText(decision, text) {
+    if (!decision || !text) return decision;
+    const checked = reconcileDateWithWareki(decision.date, text);
+    if (!checked.corrected) return decision;
+    console.log(`[自動改名] AI の日付 ${decision.date} を本文の「${checked.source}」に合わせて ${checked.date} に直しました`);
+    return { ...decision, date: checked.date };
 }
 
 function stripCodeFence(text) {
@@ -870,7 +884,7 @@ async function maybeAutoRenameDocument(sourcePath, ocrOutputPath = null, aiProvi
     }
 
     const text = getResponseText(result);
-    const decision = parseDecisionText(text, namingMode);
+    const decision = checkDecisionDateAgainstText(parseDecisionText(text, namingMode), excerpt);
     const newBaseName = buildAutoRenameBaseName(decision, namingMode);
     const ext = path.extname(absSourcePath);
     const preferredNewPath = path.join(path.dirname(absSourcePath), `${newBaseName}${ext}`);
@@ -897,6 +911,7 @@ module.exports = {
     getNamingPrompt,
     isAutoRenameFormatted,
     parseDecisionText,
+    checkDecisionDateAgainstText,
     buildRenamePairs,
     readPdfPageSizes,
     maybeAutoRenameDocument

@@ -27,6 +27,7 @@ const {
     formatTimestamp,
 } = require('./lib/audio_silence');
 const { resolveFfmpegTools, resolveParakeet, findInstalledFfprobe } = require('./lib/tool_resolver');
+const { warekiToWesternYear } = require('./lib/wareki');
 
 const SUPPORTED_AUDIO_EXTENSIONS = new Set([
     '.mp3',
@@ -1421,9 +1422,9 @@ function normalizeJapaneseDateForFilename(value: any) {
     const era = text.match(/(令和|平成|昭和)(元|\d{1,2})年\s*(\d{1,2})月\s*(\d{1,2})日/);
     if (!era) return '';
 
-    const eraYear = era[2] === '元' ? 1 : Number(era[2]);
-    const base = era[1] === '令和' ? 2018 : era[1] === '平成' ? 1988 : 1925;
-    return `${base + eraYear}-${pad2(Number(era[3]))}-${pad2(Number(era[4]))}`;
+    const year = warekiToWesternYear(era[1], era[2]);
+    if (!Number.isFinite(year)) return '';
+    return `${year}-${pad2(Number(era[3]))}-${pad2(Number(era[4]))}`;
 }
 
 function isValidCalendarDate(value: string) {
